@@ -705,6 +705,16 @@ def test_guard_allows_only_one_like_tap_per_task():
     assert Guard().check("tap", {"element_id": 29}, feed).allow     # other buttons are unaffected
 
 
+def test_cannot_claim_liked_without_tapping_like():
+    """Local model: said "Like कर दिया" without tapping Like."""
+    brain = ScriptedBrain([
+        ("finish", {"success": True, "say": "जी सर, लाइक कर दिया।"}),   # pushed back
+        ("finish", {"success": True, "say": "जी सर, लाइक कर दिया।"}),
+    ])
+    _run(brain, "pehli post like karo")
+    assert any("NOT DONE" in (m.get("content") or "") for m in brain.seen[1])
+
+
 def test_selected_state_is_shown_to_the_model():
     from saathi.screen import format_screen
     text = format_screen({"app": "x", "elements": [{"id": 1, "desc": "Like", "click": True, "selected": True}]})

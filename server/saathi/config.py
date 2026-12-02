@@ -51,6 +51,8 @@ class Config:
     sarvam_tts_pace: float = 1.0        # 0.5 (slow) to 2.0 (fast); JARVIS style sounds best ~0.9
     # How Leo talks: "jarvis" (calm, formal, calls the user "सर") or "friend" (warm, casual)
     persona: str = "friend"
+    # Local models (Ollama) used in GROQ_FALLBACK_MODELS as "local:<name>", e.g. local:qwen3.5:4b
+    local_llm_url: str = "http://127.0.0.1:11434/v1"
     # Effect on the spoken voice: "jarvis" (light digital AI sound) or "none"
     voice_effect: str = "none"
     # The assistant's name, also the wake word ("Leo, WhatsApp kholo" / "Jarvis, WhatsApp kholo")
@@ -105,6 +107,7 @@ def load_config() -> Config:
         sarvam_tts_language=os.getenv("SARVAM_TTS_LANGUAGE", "hi-IN").strip(),
         sarvam_tts_pace=_float("SARVAM_TTS_PACE", 1.0),
         persona=os.getenv("PERSONA", "friend").strip().lower(),
+        local_llm_url=os.getenv("LOCAL_LLM_URL", "http://127.0.0.1:11434/v1").strip(),
         voice_effect=os.getenv("VOICE_EFFECT", "none").strip().lower(),
         assistant_name=os.getenv("ASSISTANT_NAME", "Leo").strip() or "Leo",
         token=os.getenv("SAATHI_TOKEN", "").strip(),

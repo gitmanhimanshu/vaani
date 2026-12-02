@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+import httpx
 import openai
 from openai import AsyncOpenAI
 
@@ -247,6 +248,13 @@ class Brain:
         raise NotImplementedError
 
 
+LOCAL_PREFIX = "local:"   # e.g. "local:qwen3.5:4b" = a model on this PC (Ollama), no rate limits
+
+
+def is_local(model: str) -> bool:
+    return model.startswith(LOCAL_PREFIX)
+
+
 class GroqBrain(Brain):
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
@@ -262,11 +270,17 @@ class GroqBrain(Brain):
                                        max_retries=0, timeout=60.0)
         return self._client
 
+    def _client_for(self, model: str) -> AsyncOpenAI:
+        return self._get_client()
+
     async def next(self, messages: list[dict[str, Any]], on_status: StatusFn | None = None) -> BrainReply:
         """Asks the first model that is not rate-limited. When one hits its free-tier limit, the
         next open model answers at once; we only wait when all of them are limited."""
-        client = self._get_client()
         models = self.cfg.groq_models
+        if not self.cfg.groq_api_key:
+            models = [m for m in models if is_local(m)]
+            if not models:
+                self._get_client()   # raises the "key missing" error
         tool_retries = 0
         net_retries = 0
         for _ in range(16):
@@ -280,6 +294,17 @@ class GroqBrain(Brain):
                 await asyncio.sleep(wait)
                 continue
             model = ready[0]
+            if is_local(model):
+                try:
+                    reply = await self._ask_local(model, messages)
+                    self.last_model = model
+                    return reply
+                except Exception as e:
+                    # Ollama not running, too slow or a bad answer: use the online models for a minute
+                    self._cooldown[model] = time.monotonic() + 60
+                    log.warning("Local model %s failed (%s), skipping it", model, str(e)[:120])
+                    continue
+            client = self._client_for(model)
             extra: dict[str, Any] = {}
             if self.cfg.groq_reasoning_effort and model.startswith("openai/gpt-oss"):
                 extra["reasoning_effort"] = self.cfg.groq_reasoning_effort
@@ -348,6 +373,53 @@ class GroqBrain(Brain):
                 for c in calls
             ]
         return BrainReply(assistant_message=assistant, tool_calls=calls, content=msg.content or "")
+
+
+    async def _ask_local(self, model: str, messages: list[dict[str, Any]]) -> BrainReply:
+        """Ollama's native /api/chat: 2-3x faster than its OpenAI-style API here (the long system
+        prompt stays cached), and thinking can really be switched off."""
+        url = self.cfg.local_llm_url.rstrip("/")
+        if url.endswith("/v1"):
+            url = url[:-3]
+        body = {"model": model[len(LOCAL_PREFIX):], "messages": [_to_ollama(m) for m in messages],
+                "tools": TOOLS, "stream": False, "think": False,
+                "options": {"temperature": 0.2, "num_predict": 512}}
+        async with httpx.AsyncClient(timeout=120.0) as http:
+            resp = await http.post(url + "/api/chat", json=body)
+        resp.raise_for_status()
+        msg = resp.json().get("message") or {}
+        calls = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            args = fn.get("arguments")
+            arguments = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+            calls.append(ToolCall(id="local_" + uuid.uuid4().hex[:8], name=str(fn.get("name") or ""),
+                                  arguments=arguments))
+        content = str(msg.get("content") or "")
+        assistant: dict[str, Any] = {"role": "assistant", "content": content}
+        if calls:
+            assistant["tool_calls"] = [
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                for c in calls]
+        if not calls and not content.strip():
+            raise BrainError("empty answer")
+        return BrainReply(assistant_message=assistant, tool_calls=calls, content=content)
+
+
+def _to_ollama(m: dict[str, Any]) -> dict[str, Any]:
+    """OpenAI-style history message -> Ollama native (tool call arguments as objects)."""
+    out: dict[str, Any] = {"role": m.get("role"), "content": m.get("content") or ""}
+    if m.get("tool_calls"):
+        calls = []
+        for tc in m["tool_calls"]:
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            calls.append({"function": {"name": fn.get("name"), "arguments": args}})
+        out["tool_calls"] = calls
+    return out
 
 
 def _retry_after(e: openai.RateLimitError, default: float) -> float:

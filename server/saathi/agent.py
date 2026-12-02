@@ -47,6 +47,11 @@ def is_send_request(task: str) -> bool:
     return bool(_SEND_WORDS.search(task or ""))
 
 
+_LIKE_TASK = re.compile(r"\blike\b|लाइक", re.IGNORECASE)
+NOT_LIKED_YET = ("NOT DONE: you never tapped a Like button, so nothing was liked. Tap the Like "
+                 "button of the post now (once), then finish. If it already shows liked, say so.")
+
+
 def now_text() -> str:
     """The laptop's local time, e.g. "Wednesday 2 December 2026, 9:15 PM (evening)"."""
     now = datetime.now()
@@ -188,6 +193,7 @@ class Agent:
             sigs: list[str] = [signature(screen)]
             acked = False
             unsent_warned = False
+            unliked_warned = False
             acks = READ_ACKS if is_read_request(task) else ACKS
             ack_task = asyncio.create_task(self._ack_later(phone, acks))
 
@@ -219,6 +225,11 @@ class Agent:
 
                 if call.name == "finish":
                     ok = bool(args.get("success", True))
+                    wants_like = bool(_LIKE_TASK.search(task)) and "unlike" not in task.lower()
+                    if ok and wants_like and not guard.liked and not unliked_warned:
+                        unliked_warned = True
+                        messages.append(_tool_msg(call.id, NOT_LIKED_YET))
+                        continue
                     wants_send = guard.sharing or (is_send_request(task) and not is_read_request(task))
                     if ok and wants_send and not guard.send_tapped:
                         # The model says "sent" but Send was never tapped: don't let it claim that
