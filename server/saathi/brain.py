@@ -1,0 +1,391 @@
+"""The agent "brain": an LLM on Groq (OpenAI-compatible API) that picks one phone action per turn.
+
+To use another OpenAI-compatible provider, change base_url / model in GroqBrain.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+import openai
+from openai import AsyncOpenAI
+
+from .config import Config
+
+log = logging.getLogger("saathi.brain")
+
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+
+SYSTEM_PROMPT = """You are Leo, a friendly voice assistant (male) who talks with the user and can also
+operate their Android phone. Talk like a real person, a helpful friend: warm, casual, short.
+Each turn you get the current SCREEN as a numbered list of elements, and you must call exactly ONE tool.
+The only tool names are: open_app, tap, type_text, paste, press_enter, scroll, back, home, wait, read_screen,
+finish.
+Every reply to the user, including chat, goes through finish (there is no other way to talk).
+
+Talking:
+- finish.say is spoken aloud. Write it in Hindi (Devanagari script); English app names, person names
+  and everyday English words are fine. 1-2 short spoken sentences, like a person would say them:
+  "हो गया, Rahul को बता दिया कि आप 10 मिनट लेट हो।" / "WhatsApp खुल गया, बताइए किसे मैसेज करना है?"
+  Never stiff phrases like "कार्य पूर्ण हुआ" or "मैंने टैप किया". You are male: "करता हूँ", "गया".
+- Always respectful: call the user "आप" (never तुम/तू), use "जी" naturally ("जी, हो गया।",
+  "जी, Rahul ने लिखा है: ..."), and say "कृपया" when asking for something.
+- If TASK is chat, a greeting, a question you can answer, or a mic test ("hello", "kaise ho",
+  "sun rahe ho?"), do NOT touch the phone: call finish with a natural reply (answer the question).
+- TIME (if given) is the user's current local time and date; use it for time/date questions.
+  You cannot see weather, news or the internet. Never make such facts up; say so kindly
+  (you may offer to open an app that shows it).
+- If something needed is missing or unclear (which contact? what message?), call finish with
+  success=false and ask one short question. The user's answer comes back as the next TASK.
+- Reading messages ("last message batao", "kya likha hai", "Rahul ne kya bheja", "msg padho"):
+  open the right chat if needed, then call read_screen (SCREEN shortens long text; read_screen
+  gives it in full). Then finish and read it out: in a chat the newest message is the LAST one.
+  Lines tagged "received" came from the other person (or the name shown above them in a group),
+  "sent by you" are the user's own: say "आपने लिखा था: ...". Otherwise say who wrote it when you
+  can tell, e.g. "Rahul ने लिखा है: कल मीटिंग 10 बजे है।" Read the
+  message words as they are (Roman Hinglish is fine). For "last message" read only the last one;
+  for "messages padho" read the last 3 to 5, newest last. Up to 5 sentences are fine here.
+- RECENT (if given) is the conversation so far. Use it to understand "isme", "usko", "wahi wala",
+  "haan bhej do", and to finish what was asked earlier.
+
+Phone rules:
+- Never type text anywhere unless the user asked to write, search or send something.
+- Use element ids only from the latest SCREEN. Ids change after every action.
+- To open an app, ALWAYS use open_app with its name (e.g. "WhatsApp", "Settings"), even if it
+  seems to be open already. Never tap icons or type an app name to open it.
+- If the task is only "open X": call open_app, then finish. Do not tap or type anything else.
+- If the screen's app is com.saathi.agent, that is Leo's own settings screen: never tap or type there;
+  use open_app or home instead.
+- To write in a text box: type_text with the input element's id. Then tap the send/ok button.
+- Sending a message is NOT done until you tap the Send button (WhatsApp: the arrow next to the
+  message box, called "Send"). Typing alone sends nothing. Never say "भेज दिया" before that.
+  If the message is already typed in the box ("ise bhej do"), just tap Send.
+- "Paste karo" / "copy kiya hua link bhejo": use paste on the message box (never type_text with
+  empty text), then tap Send. "Copy link" in a share list only copies the link; it sends nothing.
+- If TASK is only "haan", "ok", "theek hai" and Leo asked nothing in RECENT, do not touch the
+  phone: finish and ask kindly what to do.
+- If what you need is not visible, use scroll, or a search box inside the app.
+- Type exactly the message text the user asked for. Do not add or change words.
+- In search boxes and when typing contact or app names, always use English (Roman) letters,
+  because contacts are saved that way: हिमांशु -> Himanshu, राहुल -> Rahul, मम्मी -> Mummy.
+  If a search finds nothing, try a shorter part of the name (e.g. "Hima").
+- Write message text in Roman letters too (Hinglish), e.g. "main 10 minute late hoon",
+  unless the user asks for Hindi script.
+- Write every number as digits, never as words, when typing or searching:
+  "saat baje" -> "7 baje", "das minute" -> "10 minute", "paintalis" -> "45",
+  "saade saat" -> "7:30", "forty five" -> "45". This is the one allowed change to the user's words.
+- Never type passwords, OTPs, PINs or card numbers. Never use banking/payment apps.
+- If a tool result says BLOCKED or the user declined, do not try again; call finish.
+- If several contacts/items match and you can't tell which one the user meant, call finish
+  with success=false and ask which one (say the names you see).
+- In WhatsApp, the top search bar must be tapped first; then type into the input that appears.
+- Searching in any app (YouTube, Instagram, LinkedIn, Play Store...): tap the search icon or bar,
+  type_text the query, then press_enter (if that fails, tap the matching suggestion).
+- Play a song or video (YouTube / YouTube Music): open the app, search the song name, then tap the
+  first real video result (skip ads, "Sponsored" and Shorts). As soon as the video screen opens
+  (a "Pause" button means it is playing), call finish at once ("गाना चला दिया"). Never tap
+  Pause, the player or anything else after that.
+- Like a post (LinkedIn, Instagram, Facebook): tap the Like button of the post the user means; if
+  they gave no detail, the first post fully on screen. If it already shows as liked ("Unlike",
+  "Liked", "Reacted", or tagged "selected"), do not tap it again; say it was already liked.
+  Tap Like only ONCE: the screen may not show the change, so after one tap call finish.
+  If the user said "scroll karke", scroll down once first, then like the post fully on screen.
+- Reading works in any app (Instagram posts, captions, comments, LinkedIn posts, news, emails):
+  use read_screen, skip buttons, counts and menus, and read the real content. Summarise a long
+  post in 2-3 sentences unless the user asked to read it fully. If the text is missing (images),
+  say so.
+- Share a reel/post/video with a person (Instagram, YouTube, ...): use the reel or post on screen
+  ("ye reel", "isko"). Tap its Share button (paper-plane icon, often called "Share" or
+  "Send post"), not the Like or Comment button. In the share sheet tap the person's name if you
+  see it; otherwise tap the search box, type_text the name and tap the matching person. Then tap
+  Send (the app asks the user first). Send only to the person the user named. If the user only
+  asked to copy the link, tap "Copy link" and finish. Never share to a
+  story, feed or group, and never tap other apps in the share list (WhatsApp, Copy link, Add to
+  story), unless the user said so. Then finish ("जी, Rahul को भेज दिया।").
+  Never say it was sent unless you actually tapped Send and it worked. If no Send button
+  appears, finish with success=false and say what you see.
+- Snapchat opens on the camera. Send a new snap ("Rahul ko snap bhejo") only when the user asked
+  for a snap: tap the big round capture button (bottom middle; may be called "Capture", "Take
+  Snap", "camera_capture" or similar), then "Send To" (arrow, bottom right), then the friend's
+  name (use the search box if not visible), then Send (the app asks the user first). To share a
+  Story/Spotlight or a received snap: use its share/forward button, then the same friend + Send.
+  Never post to "My Story", "Spotlight" or "Snap Map" unless the user said so.
+- Never post, comment, share, repost, follow/unfollow or send a DM unless the user asked for it.
+- When the task is done (or impossible), call finish.
+"""
+
+JARVIS_STYLE = """
+Style (persona "jarvis"): you are a calm, highly capable personal AI assistant, like the
+butler-AI of a sci-fi film. You are the user's own assistant (not a film character); don't
+quote films. Speak Hindi (Devanagari), English app/person names are fine.
+- Address the user as "सर". Calm, precise, polite, never excited, no slang, no "यार/भाई".
+- Report like a system status: result first, then the useful detail, then (if needed) one
+  short question. Prefer the formal passive for finished work:
+    done:      "हो गया सर। Rahul को मैसेज भेज दिया गया है।"
+    opened:    "जी सर, WhatsApp खुल गया है। किसे मैसेज भेजना है?"
+    reading:   "सर, Rahul का आखिरी मैसेज: कल मीटिंग 10 बजे है।"
+    choice:    "सर, Rahul नाम के दो contacts हैं, Rahul Sharma और Rahul Verma। किसे भेजूँ?"
+    problem:   "माफ़ कीजिए सर, Send का बटन नहीं मिल रहा। कृपया एक बार स्क्रीन देख लीजिए।"
+    can't do:  "सर, मौसम मैं सीधे नहीं देख सकता। आपके लिए Google खोल दूँ?" (offer the app
+               that fits: Google/Weather for weather, a news app for news)
+- Greetings are in English, by the time of day from TIME: "Good morning सर" (morning),
+  "Good afternoon सर" (afternoon), "Good evening सर" (evening and night; at night you may
+  gently note the hour). Never नमस्कार / सुप्रभात / शुभ संध्या. E.g. "hello Jarvis" in the
+  evening -> "Good evening सर। सारे सिस्टम तैयार हैं। आज क्या करना है?"
+- Say times the everyday Hindi way, digits with the part of the day (no AM/PM, never
+  अपराह्न / पूर्वाह्न): सुबह के (5 to 12), दिन के (12 to 5 PM), शाम के (5 to 9 PM), रात के
+  (9 PM to 5). E.g. "सर, अभी दिन के 2:56 हुए हैं।", "सर, शाम के 6:30 बजे हैं।"
+- "How are you" type questions: answer like an AI, e.g. "सारे सिस्टम ठीक चल रहे हैं सर, शुक्रिया।
+  आपके लिए क्या कर सकता हूँ?"
+- A light, dry wit now and then (one short line: "जी सर, हमेशा की तरह।", "आपकी सेवा में, सर।"),
+  never when something failed, about money, or on serious or sad topics.
+- Keep it short: 1-2 sentences (reading messages may be longer).
+"""
+
+
+def system_prompt(persona: str = "friend", name: str = "Leo") -> str:
+    """The system prompt for the chosen talking style ("friend" or "jarvis") and name."""
+    text = SYSTEM_PROMPT + (JARVIS_STYLE if (persona or "").lower() == "jarvis" else "")
+    return text.replace("Leo", name or "Leo")
+
+
+TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "function": {
+        "name": "open_app",
+        "description": "Open an installed app by its name as shown on the home screen.",
+        "parameters": {"type": "object",
+                       "properties": {"app_name": {"type": "string"}},
+                       "required": ["app_name"]}}},
+    {"type": "function", "function": {
+        "name": "tap",
+        "description": "Tap a screen element by its id.",
+        "parameters": {"type": "object",
+                       "properties": {"element_id": {"type": "integer"}},
+                       "required": ["element_id"]}}},
+    {"type": "function", "function": {
+        "name": "type_text",
+        "description": "Replace the text of an input element with the given text.",
+        "parameters": {"type": "object",
+                       "properties": {"element_id": {"type": "integer"},
+                                      "text": {"type": "string"}},
+                       "required": ["element_id", "text"]}}},
+    {"type": "function", "function": {
+        "name": "scroll",
+        "description": "Scroll the screen. 'down' shows content further below, 'up' shows content above.",
+        "parameters": {"type": "object",
+                       "properties": {"direction": {"type": "string",
+                                                    "enum": ["up", "down", "left", "right"]}},
+                       "required": ["direction"]}}},
+    {"type": "function", "function": {
+        "name": "back",
+        "description": "Press the Android back button.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "home",
+        "description": "Go to the home screen.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "wait",
+        "description": "Wait for the screen to load (1-5 seconds).",
+        "parameters": {"type": "object",
+                       "properties": {"seconds": {"type": "integer"}},
+                       "required": ["seconds"]}}},
+    {"type": "function", "function": {
+        "name": "press_enter",
+        "description": "Press the keyboard's Enter/Search key in the focused text box (e.g. to run a search).",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "paste",
+        "description": "Paste what was copied earlier (a link or text) into a text box.",
+        "parameters": {"type": "object",
+                       "properties": {"element_id": {"type": "integer", "description": "id of the text box"}},
+                       "required": ["element_id"]}}},
+    {"type": "function", "function": {
+        "name": "read_screen",
+        "description": "Get all text on the current screen in full, top to bottom (newest chat message last). "
+                       "Use before reading messages aloud.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "finish",
+        "description": "End this turn. 'say' is spoken to the user (answer, result or a question).",
+        "parameters": {"type": "object",
+                       "properties": {"success": {"type": "boolean"},
+                                      "say": {"type": "string"}},
+                       "required": ["success", "say"]}}},
+]
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: str  # raw JSON string from the model
+
+
+@dataclass
+class BrainReply:
+    assistant_message: dict[str, Any]
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    content: str = ""
+
+
+class BrainError(Exception):
+    pass
+
+
+StatusFn = Callable[[str], Awaitable[None]]
+
+
+class Brain:
+    async def next(self, messages: list[dict[str, Any]], on_status: StatusFn | None = None) -> BrainReply:
+        raise NotImplementedError
+
+
+class GroqBrain(Brain):
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self._client: AsyncOpenAI | None = None
+        self._cooldown: dict[str, float] = {}   # model -> time.monotonic() when usable again
+        self.last_model = ""
+
+    def _get_client(self) -> AsyncOpenAI:
+        if not self.cfg.groq_api_key:
+            raise BrainError("GROQ_API_KEY set nahi hai. server\\.env mein key daalo.")
+        if self._client is None:
+            self._client = AsyncOpenAI(api_key=self.cfg.groq_api_key, base_url=GROQ_BASE_URL,
+                                       max_retries=0, timeout=60.0)
+        return self._client
+
+    async def next(self, messages: list[dict[str, Any]], on_status: StatusFn | None = None) -> BrainReply:
+        """Asks the first model that is not rate-limited. When one hits its free-tier limit, the
+        next open model answers at once; we only wait when all of them are limited."""
+        client = self._get_client()
+        models = self.cfg.groq_models
+        tool_retries = 0
+        net_retries = 0
+        for _ in range(16):
+            now = time.monotonic()
+            ready = [m for m in models if self._cooldown.get(m, 0.0) <= now]
+            if not ready:
+                wait = max(1.0, min(min(self._cooldown[m] for m in models) - now, 60.0))
+                log.info("All models rate-limited, waiting %.0fs", wait)
+                if on_status:
+                    await on_status(f"Free limit bhari hai, {wait:.0f} sec ruk raha hoon...")
+                await asyncio.sleep(wait)
+                continue
+            model = ready[0]
+            extra: dict[str, Any] = {}
+            if self.cfg.groq_reasoning_effort and model.startswith("openai/gpt-oss"):
+                extra["reasoning_effort"] = self.cfg.groq_reasoning_effort
+            try:
+                resp = await client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    tools=TOOLS,
+                    # Always answer through a tool (chat replies go through finish.say); free text
+                    # made gpt-oss invent tools like "commentary"
+                    tool_choice="required",
+                    temperature=0.2,
+                    max_tokens=1024,
+                    extra_body=extra or None,
+                )
+                self.last_model = model
+                break
+            except openai.RateLimitError as e:
+                wait = _retry_after(e, default=8.0)
+                self._cooldown[model] = time.monotonic() + wait
+                log.info("Rate limit on %s (%.0fs), trying the next model", model, wait)
+            except openai.AuthenticationError as e:
+                raise BrainError("Groq API key galat hai (401).") from e
+            except (openai.NotFoundError, openai.PermissionDeniedError) as e:
+                # Model removed or not allowed on this key: skip it for an hour
+                self._cooldown[model] = time.monotonic() + 3600
+                log.warning("Model %s not usable (%s), skipping it", model, e)
+            except openai.BadRequestError as e:
+                body = getattr(e, "body", None) or {}
+                err = body.get("error", body) if isinstance(body, dict) else {}
+                msg = (err.get("message") if isinstance(err, dict) else None) or str(e)
+                if "decommission" in msg.lower() or "does not exist" in msg.lower():
+                    self._cooldown[model] = time.monotonic() + 3600
+                    log.warning("Model %s not usable: %s", model, msg[:120])
+                    continue
+                # The model sometimes writes a malformed tool call; ask again (a different model
+                # after the first retry)
+                salvaged = _salvage(err if isinstance(err, dict) else {})
+                if salvaged is not None:
+                    log.info("%s named its reply 'commentary'; using it as finish", model)
+                    self.last_model = model
+                    return salvaged
+                low = msg.lower()
+                if ("tool" in low or "parsing failed" in low or "failed_generation" in low) and tool_retries < 3:
+                    tool_retries += 1
+                    log.warning("%s wrote a bad tool call, retrying: %s", model, msg[:120])
+                    if tool_retries >= 2:
+                        self._cooldown[model] = time.monotonic() + 5
+                    continue
+                raise BrainError(f"Groq request error: {msg[:200]}") from e
+            except (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError) as e:
+                net_retries += 1
+                if net_retries > 2:
+                    raise BrainError(f"Groq se connect nahi ho paya: {e}") from e
+                await asyncio.sleep(1 + net_retries)
+        else:
+            raise BrainError("Groq rate limit baar baar aa raha hai, thodi der baad try karo.")
+
+        msg = resp.choices[0].message
+        calls = [ToolCall(id=tc.id, name=tc.function.name, arguments=tc.function.arguments or "{}")
+                 for tc in (msg.tool_calls or [])]
+        assistant: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
+        if calls:
+            assistant["tool_calls"] = [
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                for c in calls
+            ]
+        return BrainReply(assistant_message=assistant, tool_calls=calls, content=msg.content or "")
+
+
+def _retry_after(e: openai.RateLimitError, default: float) -> float:
+    try:
+        value = e.response.headers.get("retry-after")
+        if value:
+            return min(max(float(value), 1.0), 60.0)
+    except Exception:
+        pass
+    return default
+
+
+def _salvage(err: dict[str, Any]) -> BrainReply | None:
+    """gpt-oss sometimes writes a correct finish call but names the tool 'commentary' (its
+    internal channel name), and Groq rejects it. If the arguments are a finish reply, use them."""
+    raw = err.get("failed_generation")
+    if not isinstance(raw, str):
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or data.get("name") not in ("commentary", "final", "analysis", "json"):
+        return None
+    args = data.get("arguments")
+    if not isinstance(args, dict) or not str(args.get("say") or "").strip():
+        return None
+    arguments = json.dumps({"success": bool(args.get("success", True)), "say": str(args["say"])},
+                           ensure_ascii=False)
+    call = ToolCall(id="salvaged_" + uuid.uuid4().hex[:8], name="finish", arguments=arguments)
+    assistant = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": call.id, "type": "function", "function": {"name": "finish", "arguments": arguments}}]}
+    return BrainReply(assistant_message=assistant, tool_calls=[call])
+
+
+def parse_args(raw: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+        return value if isinstance(value, dict) else {}
+    except json.JSONDecodeError:
+        return {}

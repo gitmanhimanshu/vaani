@@ -1,0 +1,24 @@
+# secrets
+server/.env
+
+# python
+server/.venv/
+__pycache__/
+.pytest_cache/
+server/tools/tts_test.wav
+
+# android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+
+# local files that should not be shared
+server/*.log
+server/.env.*
+!server/.env.example
+voice_samples/
+android/.kotlin/
+.idea/
+*.iml
