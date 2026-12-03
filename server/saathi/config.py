@@ -71,6 +71,10 @@ class Config:
     speak_on: str = "phone"
     # After Leo replies, the next sentence within this many seconds needs no "Leo" (conversation)
     follow_up_seconds: float = 8.0
+    # After the wake word (or any command) stay awake this long: no wake word needed (0 = off)
+    awake_minutes: float = 0.0
+    # A quick "जी, अभी करता हूँ" before slow phone work
+    say_ok_first: bool = True
     # How many earlier commands and replies Leo remembers (for "isme", "usko", "wahi wala")
     memory_turns: int = 4
     # Smart Turn: decide from the voice whether the user has finished speaking
@@ -118,6 +122,8 @@ def load_config() -> Config:
         speak_steps=_bool("SPEAK_EACH_STEP", False),
         speak_on=os.getenv("SPEAK_ON", "phone").strip().lower(),
         follow_up_seconds=_float("FOLLOW_UP_SECONDS", 8.0),
+        awake_minutes=_float("AWAKE_MINUTES", 0.0),
+        say_ok_first=_bool("SAY_OK_FIRST", True),
         memory_turns=_int("MEMORY_TURNS", 4),
         smart_turn=_bool("SMART_TURN", True),
     )

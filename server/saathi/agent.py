@@ -303,6 +303,8 @@ class Agent:
         await self._ack_now(phone, acks)
 
     async def _ack_now(self, phone: PhoneLink, acks: list[str]) -> None:
+        if not self.cfg.say_ok_first:
+            return
         try:
             await self.say(phone, random.choice(acks), cache=True)
         except Exception:

@@ -33,7 +33,7 @@ from fastapi.responses import HTMLResponse
 from . import __version__
 from .agent import Agent, Conversation, wav_seconds
 from .pc_audio import PcSpeaker
-from .brain import Brain, GroqBrain
+from .brain import Brain, GroqBrain, system_prompt
 from .config import Config, load_config
 from .numbers import words_to_digits
 from .phone import PhoneLink
@@ -52,6 +52,13 @@ ECHO_OVERLAP = 0.5          # this share of words also in Leo's last line = prob
 
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+_SLEEP = re.compile(r"\b(so\s*jao|sleep|aaram\s*karo|chup\s*ho\s*jao|bye)\b|सो जाओ|आराम करो", re.IGNORECASE)
+
+
+def is_sleep(text: str) -> bool:
+    """ "so jao" / "sleep": stop listening without the wake word."""
+    return len(_words(text)) <= 5 and bool(_SLEEP.search(text or ""))
 
 
 def _is_local(host: str) -> bool:
@@ -115,14 +122,39 @@ def _words(text: str) -> list[str]:
     return re.findall(r"\w+", (text or "").lower())
 
 
+# Devanagari -> rough Latin consonants, so "शाम के" and "shaam ke" compare equal ("shm k")
+_DEV = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "n", "च": "ch", "छ": "ch", "ज": "j", "झ": "jh",
+    "ञ": "n", "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n", "त": "t", "थ": "th", "द": "d",
+    "ध": "dh", "न": "n", "प": "p", "फ": "f", "ब": "b", "भ": "bh", "म": "m", "य": "y", "र": "r",
+    "ल": "l", "व": "v", "श": "sh", "ष": "sh", "स": "s", "ह": "h", "ं": "n", "ँ": "n", "ः": "h",
+    "क़": "k", "ख़": "kh", "ग़": "g", "ज़": "j", "फ़": "f", "ड़": "r", "ढ़": "rh",
+}
+
+
+def _skeleton(word: str) -> str:
+    """A spelling-free key for a word, the same for Hindi script and Roman letters."""
+    w = word.lower()
+    if re.search(r"[ऀ-ॿ]", w):
+        w = "".join(_DEV.get(ch, "") if "ऀ" <= ch <= "ॿ" else ch for ch in w)
+    w = w.replace("ph", "f").replace("w", "v").replace("z", "j").replace("q", "k")
+    w = re.sub(r"[aeiou]", "", w)
+    return re.sub(r"(.)\1+", r"\1", w)
+
+
+def _skel_words(text: str) -> list[str]:
+    return [k for k in (_skeleton(t) for t in re.findall(r"[\wऀ-ॿ]+", text or "")) if k]
+
+
 def looks_like_echo(heard: str, leo_said: str) -> bool:
-    """True when what the mic heard is mostly Leo's own last sentence."""
-    heard_words = _words(heard)
-    said = set(_words(leo_said))
+    """True when what the mic heard is mostly Leo's own last sentence (in either script)."""
+    heard_words = _skel_words(heard)
+    said = set(_skel_words(leo_said))
     if not heard_words or not said:
         return False
     same = sum(1 for w in heard_words if w in said)
-    return same / len(heard_words) >= ECHO_OVERLAP
+    # A real echo is a run of words; a one-word "haan" can look like "hoon" in the question
+    return same >= min(2, len(said)) and same / len(heard_words) >= ECHO_OVERLAP
 
 
 class Session:
@@ -131,6 +163,8 @@ class Session:
         self.agent = agent
         self.task: asyncio.Task | None = None
         self.awaiting_command_until = 0.0
+        self.awake_seconds = max(0.0, cfg.awake_minutes) * 60
+        self.awake_until = 0.0      # after "Jarvis": no wake word needed until then
         self.convo = Conversation(cfg.memory_turns)
         # A sentence that sounded unfinished, waiting for the rest
         self.pending: tuple[str, dict[str, Any]] | None = None
@@ -140,8 +174,20 @@ class Session:
     def running(self) -> bool:
         return self.task is not None and not self.task.done()
 
+    @property
+    def awake(self) -> bool:
+        return time.monotonic() < self.awake_until
+
+    def wake(self) -> None:
+        """Stay awake for AWAKE_MINUTES more (each command starts the time again)."""
+        if self.awake_seconds:
+            if not self.awake:
+                log.info("Awake for %.0f min", self.awake_seconds / 60)
+            self.awake_until = time.monotonic() + self.awake_seconds
+
     def start(self, text: str) -> None:
         log.info("Task: %s", text)
+        self.wake()
         self.convo.follow_up_until = 0.0
         self.task = asyncio.create_task(self.agent.run(text, self.phone, self.convo))
 
@@ -170,8 +216,17 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
     ui_state: dict[str, Any] = {"handler": None}     # the connected phone's handler for UI commands
     attach_log_handler(bus)
 
+    @app.on_event("startup")
+    async def warm_up_local_model() -> None:
+        warm = getattr(brain, "warmup", None)
+        if warm is not None and any(m.startswith("local:") for m in cfg.groq_models):
+            asyncio.create_task(warm(system_prompt(cfg.persona, cfg.assistant_name)))
+
+    def voice_on_pc() -> bool:
+        return pc is not None and pc.available and cfg.speak_on == "pc"
+
     def pc_speaking_at(t: float) -> bool:
-        return pc is not None and pc.available and cfg.speak_on == "pc" and pc.is_speaking(t)
+        return voice_on_pc() and pc.is_speaking(t)
 
     def stop_voice_on_pc() -> None:
         if pc is not None and pc.available:
@@ -316,12 +371,21 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                 now = time.monotonic()
                 rest = strip_wake(text)
                 if rest is None:
-                    if now < s.awaiting_command_until or s.convo.in_follow_up():
+                    if s.awake and looks_like_echo(text, agent.last_spoken):
+                        log.info("Ignored own voice: %s", text)     # Jarvis's reply came back late
+                        return
+                    if s.awake and is_sleep(text):
+                        s.awake_until = 0.0
+                        await phone.send({"type": "transcript", "text": text})
+                        await agent.say(phone, "जी, ज़रूरत हो तो नाम लेकर बुलाइए।", cache=True)
+                        return
+                    if now < s.awaiting_command_until or s.convo.in_follow_up() or s.awake:
                         s.awaiting_command_until = 0.0
                     else:
                         await phone.send({"type": "transcript", "text": text, "ignored": True})
                         return
                 elif rest == "":
+                    s.wake()
                     s.awaiting_command_until = now + FOLLOW_UP_SECONDS
                     await phone.send({"type": "transcript", "text": text})
                     await agent.say(phone, "जी, बोलिए।", cache=True)
@@ -358,7 +422,11 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
             # The user answered while Leo was still finishing its reply (normal in conversation).
             # Inside the follow-up window, take it as the next command unless it looks like echo.
             last = s.convo.turns[-1].leo if s.convo.turns else ""
-            if (not s.running and s.convo.in_follow_up() and not echo
+            # Not with the voice on the PC: the phone has no echo canceller for the PC speakers, and
+            # Jarvis's own reply came back as a "follow-up" (seen on the phone: it talked to itself
+            # in a loop). The text echo check can't help there: Leo speaks Devanagari, the mic's
+            # transcript is Roman.
+            if (not voice_on_pc() and not s.running and s.convo.in_follow_up() and not echo
                     and len(_words(text)) >= FOLLOW_UP_MIN_WORDS and not looks_like_echo(text, last)):
                 log.info("Follow-up started while Leo was speaking: %s", text)
                 await stop_voice()
@@ -377,7 +445,8 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
             rest = strip_wake(text)
             if rest == "":
                 return False          # "Leo" alone has its own follow-up window
-            return rest is not None or s.convo.in_follow_up() or time.monotonic() < s.awaiting_command_until
+            return (rest is not None or s.convo.in_follow_up() or s.awake
+                    or time.monotonic() < s.awaiting_command_until)
 
         def hold(text: str, msg: dict[str, Any], seconds: float) -> None:
             s.pending = (text, msg)

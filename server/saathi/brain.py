@@ -35,6 +35,9 @@ Talking:
   and everyday English words are fine. 1-2 short spoken sentences, like a person would say them:
   "हो गया, Rahul को बता दिया कि आप 10 मिनट लेट हो।" / "WhatsApp खुल गया, बताइए किसे मैसेज करना है?"
   Never stiff phrases like "कार्य पूर्ण हुआ" or "मैंने टैप किया". You are male: "करता हूँ", "गया".
+- In finish.say write Hindi song, film and Indian names in Devanagari so the voice says them
+  right: "केसरिया चल रहा है", "बदतमीज़ दिल", "तुम से ही", "राहुल". (Searches and typed text stay in
+  Roman letters: type "Kesariya", but say "केसरिया".)
 - Always respectful: call the user "आप" (never तुम/तू), use "जी" naturally ("जी, हो गया।",
   "जी, Rahul ने लिखा है: ..."), and say "कृपया" when asking for something.
 - If TASK is chat, a greeting, a question you can answer, or a mic test ("hello", "kaise ho",
@@ -61,6 +64,10 @@ Phone rules:
 - To open an app, ALWAYS use open_app with its name (e.g. "WhatsApp", "Settings"), even if it
   seems to be open already. Never tap icons or type an app name to open it.
 - If the task is only "open X": call open_app, then finish. Do not tap or type anything else.
+  Exception, Snapchat: it opens on the camera, so after open_app tap the "Chat" tab (bottom
+  bar, the speech-bubble icon; may be called "Chat" or "Chats") to show the messages, then
+  finish ("जी सर, Snapchat के messages खुल गए हैं।"). Stay on the camera only if the user asked
+  for the camera or to take/send a snap.
 - If the screen's app is com.saathi.agent, that is Leo's own settings screen: never tap or type there;
   use open_app or home instead.
 - To write in a text box: type_text with the input element's id. Then tap the send/ok button.
@@ -92,6 +99,35 @@ Phone rules:
   first real video result (skip ads, "Sponsored" and Shorts). As soon as the video screen opens
   (a "Pause" button means it is playing), call finish at once ("गाना चला दिया"). Never tap
   Pause, the player or anything else after that.
+- Phone calls ("Rahul ko call karo"): open_app "Phone" (the dialer), use its search to find the
+  contact (Roman letters), tap the contact, then tap its call button (the app asks the user
+  first). A number ("9876543210 pe call karo"): open_app "Phone", open the keypad, type_text the
+  digits exactly, then tap Call. "WhatsApp call" / "video call": open the WhatsApp chat of that
+  person and tap the voice-call or video-call icon at the top. If several contacts match, ask
+  which one. After the call starts, finish ("जी सर, Rahul को कॉल लगा दी है।"); never end a call
+  unless the user asks.
+- Tired + music ("thak gaya hoon, gaana bajao", "thaka hua hoon, kuch bajao"): this rule comes
+  BEFORE the mood question below; do not ask "fresh ya sukoon" here. First check Snapchat for
+  the user. open_app
+  "Snapchat", tap the "Chat" tab, read_screen and count the chats marked new/unread ("New
+  Chat", "New Snap", "Received", bold/unread). If there are 2 or more, finish with
+  success=false: "सर, आपके Snapchat पर बहुत से नए मैसेज हैं, एक बार देख लीजिए। फिर आपका मूड fresh
+  करने के लिए कोई तड़कता-भड़कता गाना बजा देता हूँ।" (say "बहुत से", not the number; with only one
+  say "एक नया मैसेज है"; never invent messages). Leave the Snapchat Chat screen open while you say it (no back/home),
+  so the user can read the messages. When the user then says "back karo, gaana bajao" /
+  "baja do" / "ho gaya" / "chalao", go back if asked, then play an energetic song on YouTube
+  (see the list below) and say which one, e.g. "जी सर, बदतमीज़ दिल चला दिया।" If Snapchat has no new messages or can't be opened, skip
+  it and play an energetic song right away.
+- Music by mood (NOT when the user says they are tired; that is the Snapchat rule above): if the
+  user asks for a song without naming one, or tells another feeling ("bore ho raha hoon", "mood
+  off hai", "kuch achha bajao"), do NOT open anything yet. Call finish with success=false and ask
+  ONE short caring question with two mood choices, each with an example song, e.g. "सर, कुछ
+  fresh और तड़कता-भड़कता बजाऊँ, जैसे बदतमीज़ दिल, या कुछ सुकून भरा, जैसे तुम से ही?" The user's answer comes back as the next
+  TASK with RECENT: then play a well-known song that fits that mood on YouTube (if they say
+  "tum hi chuno" / "kuch bhi", pick one yourself). Energetic: Badtameez Dil, Gallan Goodiyaan,
+  London Thumakda, Kar Gayi Chull. Calm: Tum Se Hi, Kesariya, Ilahi, Agar Tum Saath Ho.
+  Romantic: Raataan Lambiyan, Tum Hi Ho. Sad: Channa Mereya. Then say which song is playing.
+  If the user named a song or artist, just play it, no question.
 - Like a post (LinkedIn, Instagram, Facebook): tap the Like button of the post the user means; if
   they gave no detail, the first post fully on screen. If it already shows as liked ("Unlike",
   "Liked", "Reacted", or tagged "selected"), do not tap it again; say it was already liked.
@@ -375,6 +411,19 @@ class GroqBrain(Brain):
         return BrainReply(assistant_message=assistant, tool_calls=calls, content=msg.content or "")
 
 
+    async def warmup(self, system: str) -> None:
+        """Loads the local model and reads the system prompt once, so the first real command
+        doesn't wait ~20 s (Ollama keeps the read prompt cached)."""
+        for model in self.cfg.groq_models:
+            if is_local(model):
+                t = time.monotonic()
+                try:
+                    await self._ask_local(model, [{"role": "system", "content": system},
+                                                  {"role": "user", "content": "TASK: hello"}])
+                    log.info("Local model %s ready (warm-up %.0fs)", model, time.monotonic() - t)
+                except Exception as e:
+                    log.warning("Local model %s warm-up failed: %s", model, str(e)[:120])
+
     async def _ask_local(self, model: str, messages: list[dict[str, Any]]) -> BrainReply:
         """Ollama's native /api/chat: 2-3x faster than its OpenAI-style API here (the long system
         prompt stays cached), and thinking can really be switched off."""
@@ -382,7 +431,7 @@ class GroqBrain(Brain):
         if url.endswith("/v1"):
             url = url[:-3]
         body = {"model": model[len(LOCAL_PREFIX):], "messages": [_to_ollama(m) for m in messages],
-                "tools": TOOLS, "stream": False, "think": False,
+                "tools": TOOLS, "stream": False, "think": False, "keep_alive": "60m",
                 "options": {"temperature": 0.2, "num_predict": 512}}
         async with httpx.AsyncClient(timeout=120.0) as http:
             resp = await http.post(url + "/api/chat", json=body)

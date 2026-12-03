@@ -870,6 +870,66 @@ def test_echo_of_the_question_from_pc_is_not_a_yes():
     assert phone.sent == ["Main 10 minute late hoon"]
 
 
+def test_echo_check_works_across_scripts():
+    """Real phone: Jarvis said Devanagari, the mic's transcript came back in Roman letters."""
+    from saathi.main import looks_like_echo
+    assert looks_like_echo("Sir, shaam ke saat bajkar 21 minute hain.", "सर, शाम के 7:21 बजे हैं।")
+    assert looks_like_echo("Ji sir, bilkul sahi, shaam ke saat bajkar 21 minute hain.",
+                           "जी सर, बिल्कुल सही, शाम के 7:21 बजे हैं।")
+    assert looks_like_echo("Ji Sir, kuch aur madad chahiye?", "जी सर, कुछ और मदद चाहिए?")
+    assert not looks_like_echo("Abhi main bahut thak gaya hoon, koi gaana chalao", "जी सर, कुछ और मदद चाहिए?")
+    assert not looks_like_echo("haan bhej do", "सर, Message \"hello\" bhej doon?")
+
+
+def test_pc_voice_echo_is_never_a_follow_up():
+    """PC speakers: Jarvis's reply heard by the phone mic must not start a new task."""
+    cfg = _cfg(token="t", speak_on="pc")
+    brain = ScriptedBrain([("finish", {"success": True, "say": "सर, शाम के 7:21 बजे हैं।"})])
+    app = create_app(cfg, brain=brain, voice=AudioVoice(cfg), pc=FakePc(busy=True))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws?token=t") as ws:
+            ws.send_json({"type": "command", "text": "abhi time kitna hua hai"})
+            _drive(ws, FakeWhatsApp(), 1)
+            _say(ws, "Sir, shaam ke saat bajkar 21 minute hain.")   # echo from the PC speakers
+            _say(ws, "Jarvis ruko", during_speech=True)              # marker, proves the echo was skipped
+            msg = ws.receive_json()
+            while msg["type"] != "stop_audio":
+                msg = ws.receive_json()
+    assert len(brain.seen) == 1
+
+
+def test_stays_awake_after_wake_word_then_sleeps():
+    brain = ScriptedBrain([("finish", {"success": True, "say": "जी सर।"}),
+                           ("finish", {"success": True, "say": "जी सर, खुल गया।"})])
+    cfg = _cfg(token="t", awake_minutes=5, follow_up_seconds=-100)   # no short follow-up window
+    app = create_app(cfg, brain=brain, voice=FakeVoice(cfg))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws?token=t") as ws:
+            _say(ws, "Leo, hello")
+            _drive(ws, FakeWhatsApp(), 1)
+            _say(ws, "WhatsApp kholo")             # no wake word: still awake
+            _drive(ws, FakeWhatsApp(), 1)
+            _say(ws, "so jao")                     # sleep
+            msg = ws.receive_json()
+            while msg["type"] != "speak":
+                msg = ws.receive_json()
+            _say(ws, "Instagram kholo")            # asleep again: ignored
+            msg = ws.receive_json()
+            while msg["type"] != "transcript":
+                msg = ws.receive_json()
+    assert len(brain.seen) == 2
+    assert msg.get("ignored") is True
+
+
+def test_no_ok_line_when_turned_off():
+    import saathi.agent as ag
+    brain = ScriptedBrain([("open_app", {"app_name": "WhatsApp"}),
+                           ("finish", {"success": True, "say": "जी, खुल गया।"})])
+    _, events = _run(brain, "WhatsApp kholo", say_ok_first=False)
+    spoken = [e["text"] for e in events if e["type"] == "speak"]
+    assert not any(a in spoken for a in ag.ACKS)
+
+
 def test_ui_page_and_live_events():
     cfg = _cfg(token="t")
     brain = ScriptedBrain([("finish", {"success": True, "say": "जी, हो गया।"})])
@@ -898,7 +958,7 @@ def test_jarvis_persona_adds_sir_to_fixed_lines():
     assert add_sir("जी, रोक दिया।") == "जी सर, रोक दिया।"
     assert add_sir("जी ठीक है, नहीं किया।") == "ठीक है सर, नहीं किया।"
     assert add_sir("जी सर, हो गया।") == "जी सर, हो गया।"
-    assert "सर" in system_prompt("jarvis") and "सर" not in system_prompt("friend").split("Phone rules")[0]
+    assert '"सर"' in system_prompt("jarvis") and '"सर"' not in system_prompt("friend")
 
 
 def test_guard_share_button_when_posting_still_asks():
