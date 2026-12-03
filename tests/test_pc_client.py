@@ -9,6 +9,7 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 sys.path.insert(0, str(REPO_DIR / "server"))
 
+from pc_client.actions import StartApp  # noqa: E402
 from pc_client.screen_reader import ScreenReader, build_screen  # noqa: E402
 from saathi.screen import format_screen  # noqa: E402
 
@@ -185,3 +186,173 @@ def test_screen_reader_keeps_node_map_until_next_read():
     assert ref1 is not None
     assert ref1.data["text"] == "File"
     assert reader.get_element(first_id) is ref1
+
+
+# ---------------------------------------------------------------------------
+# M2: actions.py + safety.py
+# ---------------------------------------------------------------------------
+
+
+FAKE_APPS = [
+    StartApp("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+    StartApp("Google Chrome", "Chrome"),
+    StartApp("Microsoft Edge", "MSEdge"),
+    StartApp("Spotify", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+    StartApp("Notes", "SomeNotesApp"),
+    StartApp("Windows PowerShell", "Microsoft.Windows.PowerShell"),
+]
+
+
+def test_open_app_matching_and_not_found():
+    from pc_client.actions import match_start_app
+
+    # Exact
+    m, _ = match_start_app("Notepad", FAKE_APPS)
+    assert m is not None and m.name == "Notepad"
+
+    # Starts-with
+    m, _ = match_start_app("Google", FAKE_APPS)
+    assert m is not None and m.name == "Google Chrome"
+
+    # Contains
+    m, _ = match_start_app("Chrome", FAKE_APPS)
+    assert m is not None and m.name == "Google Chrome"
+
+    # Reverse-contains ("Spotify Music" contains "Spotify")
+    m, _ = match_start_app("Spotify Music", FAKE_APPS)
+    assert m is not None and m.name == "Spotify"
+
+    # Not found with suggestions
+    m, sim = match_start_app("Notx", FAKE_APPS)
+    assert m is None
+    assert "Notepad" in sim and "Notes" in sim
+
+
+def test_safety_blocks_terminals_paths_banking_and_bad_hotkeys():
+    from pc_client.safety import check_pc_action
+
+    # Terminals and system tools
+    for bad_app in (
+        "Command Prompt",
+        "cmd",
+        "PowerShell",
+        "Windows PowerShell",
+        "Windows Terminal",
+        "Terminal",
+        "Registry Editor",
+        "regedit",
+        "Task Scheduler",
+        "Services",
+        "Group Policy",
+        "Disk Management",
+        "setup.ps1",
+        "run.bat",
+        "script.cmd",
+    ):
+        res = check_pc_action("open_app", {"app_name": bad_app}, {})
+        assert res and res.startswith("BLOCKED:"), f"Expected BLOCKED for {bad_app}, got {res}"
+
+    # Restricted paths in type_text / open_url / active window
+    for bad_path in (
+        r"D:\Data\secret.txt",
+        r"d:/data",
+        r"C:\Users\Admin\.aws\credentials",
+        r"C:\Users\Admin\.ssh\id_rsa",
+        r"D:\Saathi\server\.env",
+    ):
+        res = check_pc_action("type_text", {"element_id": 1, "text": bad_path}, {"app": "notepad", "title": "Notepad"})
+        assert res and res.startswith("BLOCKED:"), f"Expected BLOCKED for path {bad_path}, got {res}"
+
+    # Banking / non-https URLs
+    for bad_url in (
+        "http://example.com",
+        "file:///C:/Users/Admin/.ssh/id_rsa",
+        "https://netbanking.hdfcbank.com",
+        "https://paytm.com",
+        "https://zerodha.com",
+        "https://www.binance.com",
+        "https://groww.in",
+    ):
+        res = check_pc_action("open_url", {"url": bad_url}, {})
+        assert res and res.startswith("BLOCKED:"), f"Expected BLOCKED for URL {bad_url}, got {res}"
+
+    assert check_pc_action("open_url", {"url": "https://www.youtube.com"}, {}) is None
+
+    # Hotkeys: blocked vs allowed
+    for bad_hk in ("win+r", "win+x", "ctrl+shift+esc", "ctrl+delete", "delete", "win+alt+del"):
+        res = check_pc_action("hotkey", {"keys": bad_hk}, {"app": "chrome"})
+        assert res and res.startswith("BLOCKED:"), f"Expected BLOCKED for hotkey {bad_hk}"
+
+    res_exp = check_pc_action("hotkey", {"keys": "alt+f4"}, {"app": "explorer"})
+    assert res_exp and res_exp.startswith("BLOCKED:")
+
+    for good_hk in ("Ctrl+L", "ctrl+t", "alt+tab", "win+d", "win+s", "ctrl+shift+t", "volume_down", "play_pause", "F5", "escape"):
+        assert check_pc_action("hotkey", {"keys": good_hk}, {"app": "chrome"}) is None, good_hk
+
+
+def test_action_executor_with_fakes():
+    from pc_client.actions import ActionExecutor
+
+    invoked = []
+    set_vals = []
+
+    class FakeInvoke:
+        def Invoke(self):
+            invoked.append(True)
+
+    class FakeValue:
+        IsReadOnly = False
+
+        def SetValue(self, v):
+            set_vals.append(v)
+
+    tree = FakeControl(
+        "WindowControl",
+        name="Untitled - Notepad",
+        bounds=(0, 0, 800, 600),
+        children=[
+            FakeControl("ButtonControl", name="Save", bounds=(10, 10, 60, 30), patterns={"InvokePattern": FakeInvoke()}),
+            FakeControl("EditControl", name="Text Editor", bounds=(10, 40, 790, 590), patterns={"ValuePattern": FakeValue()}),
+            FakeControl("EditControl", name="Password", bounds=(10, 60, 200, 90), password=True),
+        ],
+    )
+    reader = ScreenReader(foreground_fn=lambda: (tree, "notepad", "Untitled - Notepad", 0))
+    reader.read_screen()
+
+    launched: list[str] = []
+    opened_urls: list[str] = []
+    sent_hotkeys: list[str] = []
+    ex = ActionExecutor(
+        reader=reader,
+        apps_fn=lambda: FAKE_APPS,
+        launch_fn=launched.append,
+        url_fn=opened_urls.append,
+        hotkey_fn=sent_hotkeys.append,
+        sleep_fn=lambda _: None,
+        focus_fn=lambda _n, _t: None,
+    )
+
+    res, _ = ex.execute("open_app", {"app_name": "Notepad"})
+    assert res == "OK opened Notepad"
+    assert launched == ["Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"]
+
+    res, _ = ex.execute("open_app", {"app_name": "Windows PowerShell"})
+    assert res.startswith("BLOCKED:")
+
+    res, _ = ex.execute("tap", {"element_id": 1})
+    assert res == "OK" and invoked == [True]
+
+    res, _ = ex.execute("type_text", {"element_id": 2, "text": "hello Jarvis"})
+    assert res == "OK typed" and set_vals == ["hello Jarvis"]
+
+    res, _ = ex.execute("type_text", {"element_id": 3, "text": "secret"})
+    assert res.startswith("BLOCKED:")
+
+    res, _ = ex.execute("open_url", {"url": "https://www.youtube.com/results?search_query=kesariya"})
+    assert res.startswith("OK opened")
+    assert opened_urls == ["https://www.youtube.com/results?search_query=kesariya"]
+
+    res, _ = ex.execute("hotkey", {"keys": "volume_down"})
+    assert res == "OK pressed volume_down"
+    assert sent_hotkeys == ["volume_down"]
+
