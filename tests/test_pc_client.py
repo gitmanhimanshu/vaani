@@ -356,3 +356,40 @@ def test_action_executor_with_fakes():
     assert res == "OK pressed volume_down"
     assert sent_hotkeys == ["volume_down"]
 
+
+# ---------------------------------------------------------------------------
+# M3: listener.py
+# ---------------------------------------------------------------------------
+
+
+def test_listener_wav_produces_one_valid_sentence():
+    import io
+    import wave
+    import numpy as np
+    from pc_client.listener import SileroVad, UtteranceSegmenter, feed_wav_through_segmenter
+
+    sample_wav = REPO_DIR / "tests" / "data" / "sample_speech.wav"
+    assert sample_wav.is_file()
+
+    utterances = feed_wav_through_segmenter(sample_wav)
+    assert len(utterances) == 1
+    wav_bytes, dur = utterances[0]
+    assert 0.8 <= dur <= 2.5
+
+    # Verify valid 16 kHz 16-bit mono WAV header
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 16000
+        assert wf.getnframes() > 0
+
+    # Pure silence produces nothing
+    vad = SileroVad()
+    silence_out = []
+    seg = UtteranceSegmenter(vad, on_utterance=lambda d, s: silence_out.append((d, s)))
+    zero_frame = np.zeros(512, dtype=np.int16)
+    for _ in range(80):
+        seg.process_frame(zero_frame)
+    assert silence_out == []
+
+
