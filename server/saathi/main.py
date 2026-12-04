@@ -217,11 +217,13 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
     ui_state: dict[str, Any] = {"handler": None, "device": "android"}  # active device handler & type for UI
     attach_log_handler(bus)
 
+    en_reply = (cfg.reply_language or "hindi").strip().lower() == "english"
+
     @app.on_event("startup")
     async def warm_up_local_model() -> None:
         warm = getattr(brain, "warmup", None)
         if warm is not None and any(m.startswith("local:") for m in cfg.groq_models):
-            asyncio.create_task(warm(system_prompt(cfg.persona, cfg.assistant_name)))
+            asyncio.create_task(warm(system_prompt(cfg.persona, cfg.assistant_name, language=cfg.reply_language)))
 
     def voice_on_pc() -> bool:
         return pc is not None and pc.available and cfg.speak_on == "pc"
@@ -350,8 +352,8 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                 answer = yes_no(text)
                 await phone.send({"type": "transcript", "text": text})
                 if answer is None:
-                    await phone.status("❓ \"Haan\" ya \"Nahi\" boliye")
-                    await agent.say(phone, "जी, हाँ या ना बोलिए।", cache=True)
+                    await phone.status('❓ Please say "Yes" or "No"' if en_reply else '❓ "Haan" ya "Nahi" boliye')
+                    await agent.say(phone, "Please say yes or no." if en_reply else "जी, हाँ या ना बोलिए।", cache=True)
                     return
                 cid = phone.pending_confirm_id()
                 phone.answer_confirm(answer)
@@ -363,7 +365,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                 if is_stop(text):
                     await phone.send({"type": "transcript", "text": text})
                     await s.cancel()
-                    await agent.say(phone, "जी, रोक दिया।", cache=True)
+                    await agent.say(phone, "Stopped." if en_reply else "जी, रोक दिया।", cache=True)
                 return
 
             # 3. New command. Hands-free audio needs the wake word ("Leo ..."), except right after
@@ -380,7 +382,12 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                     if s.awake and is_sleep(text):
                         s.awake_until = 0.0
                         await phone.send({"type": "transcript", "text": text})
-                        await agent.say(phone, "जी, ज़रूरत हो तो नाम लेकर बुलाइए।", cache=True)
+                        await agent.say(
+                            phone,
+                            "Understood. Call my name whenever you need me." if en_reply
+                            else "जी, ज़रूरत हो तो नाम लेकर बुलाइए।",
+                            cache=True,
+                        )
                         return
                     if now < s.awaiting_command_until or s.convo.in_follow_up() or s.awake:
                         s.awaiting_command_until = 0.0
@@ -391,7 +398,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                     s.wake()
                     s.awaiting_command_until = now + FOLLOW_UP_SECONDS
                     await phone.send({"type": "transcript", "text": text})
-                    await agent.say(phone, "जी, बोलिए।", cache=True)
+                    await agent.say(phone, "Yes, go ahead." if en_reply else "जी, बोलिए।", cache=True)
                     return
                 else:
                     command = rest
@@ -406,7 +413,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                 await phone.send({"type": "transcript", "text": text})
                 if s.running:
                     await s.cancel()
-                    await agent.say(phone, "जी, रोक दिया।", cache=True)
+                    await agent.say(phone, "Stopped." if en_reply else "जी, रोक दिया।", cache=True)
                 return
             # Leo's own voice coming back through the mic (above all from PC speakers) must never
             # count as an answer: the question "... bhej doon?" itself contains "bhej".

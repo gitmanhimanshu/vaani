@@ -227,20 +227,84 @@ Windows PC rules:
 - When the task is done (or impossible), call finish."""
 
 
-def system_prompt(persona: str = "friend", name: str = "Leo", device: str = "android") -> str:
-    """The system prompt for the chosen talking style ("friend" or "jarvis"), name, and device."""
-    if (device or "android").strip().lower() == "windows":
-        base = (
-            _COMMON_INTRO.format(
-                device_phrase="Windows PC",
-                tool_names="open_app, tap, type_text, paste, press_enter, scroll, back, home, wait, hotkey, open_url, read_screen, finish",
-                device_noun="PC",
-            )
-            + WINDOWS_RULES
+_COMMON_INTRO_EN = """You are Leo, a friendly voice assistant (male) who talks with the user and can also
+operate their {device_phrase}. Talk like a real person: warm, natural, concise.
+Each turn you get the current SCREEN as a numbered list of elements, and you must call exactly ONE tool.
+The only tool names are: {tool_names}.
+Every reply to the user, including chat, goes through finish (there is no other way to talk).
+
+Talking:
+- finish.say is spoken aloud. Write ONLY in clear, natural, concise English (even if the user
+  spoke in Hindi or Hinglish). Keep replies to 1-2 short spoken sentences:
+  "Done, I told Rahul you will be 10 minutes late." / "WhatsApp is open, who should I message?"
+  Never sound robotic.
+- Always be polite and respectful.
+- If TASK is chat, a greeting, a question you can answer, or a mic test ("hello", "how are you",
+  "can you hear me?"), do NOT touch the {device_noun}: call finish with a natural English reply.
+- TIME (if given) is the user's current local time and date; use it for time/date questions.
+  You cannot see weather, news or the internet directly; say so politely and offer to open an app.
+- If something needed is missing or unclear (which contact? what message?), call finish with
+  success=false and ask one short question in English.
+- Reading messages: open the right chat if needed, call read_screen, then finish and read it out
+  (newest message is LAST; "received" = other person, "sent by you" = the user).
+- RECENT (if given) is the conversation so far. Use it to understand follow-ups ("in this", "to him",
+  "yes send it") and finish earlier requests."""
+
+JARVIS_STYLE_EN = """
+Style (persona "jarvis"): you are a calm, highly capable personal AI assistant, like the
+butler-AI of a sci-fi film. Speak in crisp, polite English (never Hindi).
+- Address the user as "sir". Calm, precise, polite, never excited, no slang.
+- Report like a system status: result first, then the useful detail, then (if needed) one short question:
+    done:      "Done, sir. The message has been sent to Rahul."
+    opened:    "Notepad is open, sir. What would you like me to write?"
+    choice:    "Sir, there are two contacts named Rahul: Rahul Sharma and Rahul Verma. Which one?"
+    problem:   "I'm sorry, sir, I couldn't find the Send button. Please check the screen."
+- Greetings by TIME: "Good morning, sir.", "Good afternoon, sir.", "Good evening, sir."
+  E.g. "hello Jarvis" in the evening -> "Good evening, sir. All systems are online. How may I assist you?"
+- Keep it short: 1-2 sentences."""
+
+
+def system_prompt(
+    persona: str = "friend",
+    name: str = "Leo",
+    device: str = "android",
+    language: str = "hindi",
+) -> str:
+    """The system prompt for the chosen talking style, name, device, and spoken language."""
+    is_win = (device or "android").strip().lower() == "windows"
+    is_en = (language or "hindi").strip().lower() == "english"
+    is_jarvis = (persona or "").lower() == "jarvis"
+
+    if is_en:
+        intro = _COMMON_INTRO_EN.format(
+            device_phrase="Windows PC" if is_win else "Android phone",
+            tool_names=(
+                "open_app, tap, type_text, paste, press_enter, scroll, back, home, wait, hotkey, open_url, read_screen, finish"
+                if is_win
+                else "open_app, tap, type_text, paste, press_enter, scroll, back, home, wait, read_screen, finish"
+            ),
+            device_noun="PC" if is_win else "phone",
         )
+        rules = WINDOWS_RULES if is_win else SYSTEM_PROMPT.split("\nPhone rules:", 1)[1]
+        if not is_win:
+            rules = "\n\nPhone rules:" + rules
+        base = intro + rules
+        style = JARVIS_STYLE_EN if is_jarvis else ""
     else:
-        base = SYSTEM_PROMPT
-    text = base + (JARVIS_STYLE if (persona or "").lower() == "jarvis" else "")
+        if is_win:
+            base = (
+                _COMMON_INTRO.format(
+                    device_phrase="Windows PC",
+                    tool_names="open_app, tap, type_text, paste, press_enter, scroll, back, home, wait, hotkey, open_url, read_screen, finish",
+                    device_noun="PC",
+                )
+                + WINDOWS_RULES
+            )
+        else:
+            base = SYSTEM_PROMPT
+        style = JARVIS_STYLE if is_jarvis else ""
+
+    text = base + style
     return text.replace("Leo", name or "Leo")
 
 
@@ -349,16 +413,22 @@ class Brain:
 
 
 LOCAL_PREFIX = "local:"   # e.g. "local:qwen3.5:4b" = a model on this PC (Ollama), no rate limits
+GEMINI_PREFIX = "gemini:"  # e.g. "gemini:gemini-2.5-flash" = fast Gemini fallback
 
 
 def is_local(model: str) -> bool:
     return model.startswith(LOCAL_PREFIX)
 
 
+def is_gemini(model: str) -> bool:
+    return model.startswith(GEMINI_PREFIX)
+
+
 class GroqBrain(Brain):
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self._client: AsyncOpenAI | None = None
+        self._gemini_http: httpx.AsyncClient | None = None
         self._cooldown: dict[str, float] = {}   # model -> time.monotonic() when usable again
         self.last_model = ""
 
@@ -370,15 +440,20 @@ class GroqBrain(Brain):
                                        max_retries=0, timeout=60.0)
         return self._client
 
+    def _get_gemini_http(self) -> httpx.AsyncClient:
+        if self._gemini_http is None:
+            self._gemini_http = httpx.AsyncClient(timeout=20.0)
+        return self._gemini_http
+
     def _client_for(self, model: str) -> AsyncOpenAI:
         return self._get_client()
 
     async def next(self, messages: list[dict[str, Any]], on_status: StatusFn | None = None) -> BrainReply:
-        """Asks the first model that is not rate-limited. When one hits its free-tier limit, the
-        next open model answers at once; we only wait when all of them are limited."""
+        """Asks the first model that is not rate-limited. When Groq is slow (> fast fallback)
+        or hits its limit, shifts immediately to Gemini."""
         models = self.cfg.groq_models
         if not self.cfg.groq_api_key:
-            models = [m for m in models if is_local(m)]
+            models = [m for m in models if is_local(m) or (bool(self.cfg.gemini_api_key) and is_gemini(m))]
             if not models:
                 self._get_client()   # raises the "key missing" error
         tool_retries = 0
@@ -390,7 +465,7 @@ class GroqBrain(Brain):
                 wait = max(1.0, min(min(self._cooldown[m] for m in models) - now, 60.0))
                 log.info("All models rate-limited, waiting %.0fs", wait)
                 if on_status:
-                    await on_status(f"Free limit bhari hai, {wait:.0f} sec ruk raha hoon...")
+                    await on_status(f"Limit reached, waiting {wait:.0f}s...")
                 await asyncio.sleep(wait)
                 continue
             model = ready[0]
@@ -404,12 +479,27 @@ class GroqBrain(Brain):
                     self._cooldown[model] = time.monotonic() + 60
                     log.warning("Local model %s failed (%s), skipping it", model, str(e)[:120])
                     continue
+            if is_gemini(model):
+                try:
+                    reply = await self._ask_gemini(model, messages)
+                    self.last_model = model
+                    return reply
+                except BrainError:
+                    raise
+                except Exception as e:
+                    self._cooldown[model] = time.monotonic() + 10
+                    log.warning("Gemini model %s failed (%s), trying next model", model, str(e)[:120])
+                    continue
+
+            has_gemini_fallback = bool(self.cfg.gemini_api_key) and any(
+                is_gemini(m) and self._cooldown.get(m, 0.0) <= now for m in models
+            )
             client = self._client_for(model)
             extra: dict[str, Any] = {}
             if self.cfg.groq_reasoning_effort and model.startswith("openai/gpt-oss"):
                 extra["reasoning_effort"] = self.cfg.groq_reasoning_effort
             try:
-                resp = await client.chat.completions.create(
+                coro = client.chat.completions.create(
                     model=model,
                     messages=messages,
                     tools=TOOLS,
@@ -420,13 +510,26 @@ class GroqBrain(Brain):
                     max_tokens=1024,
                     extra_body=extra or None,
                 )
+                fast_limit = self.cfg.groq_fast_fallback_seconds
+                if has_gemini_fallback and fast_limit > 0:
+                    resp = await asyncio.wait_for(coro, timeout=fast_limit)
+                else:
+                    resp = await coro
                 self.last_model = model
                 break
+            except asyncio.TimeoutError:
+                self._cooldown[model] = time.monotonic() + 30.0
+                log.info("Groq %s exceeded %.1fs, shifting to Gemini", model, self.cfg.groq_fast_fallback_seconds)
+                continue
             except openai.RateLimitError as e:
                 wait = _retry_after(e, default=8.0)
                 self._cooldown[model] = time.monotonic() + wait
                 log.info("Rate limit on %s (%.0fs), trying the next model", model, wait)
             except openai.AuthenticationError as e:
+                if has_gemini_fallback:
+                    self._cooldown[model] = time.monotonic() + 3600
+                    log.warning("Groq auth failed (401), shifting to Gemini")
+                    continue
                 raise BrainError("Groq API key galat hai (401).") from e
             except (openai.NotFoundError, openai.PermissionDeniedError) as e:
                 # Model removed or not allowed on this key: skip it for an hour
@@ -456,6 +559,10 @@ class GroqBrain(Brain):
                     continue
                 raise BrainError(f"Groq request error: {msg[:200]}") from e
             except (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError) as e:
+                if has_gemini_fallback:
+                    self._cooldown[model] = time.monotonic() + 15.0
+                    log.info("Groq error (%s), shifting to Gemini", type(e).__name__)
+                    continue
                 net_retries += 1
                 if net_retries > 2:
                     raise BrainError(f"Groq se connect nahi ho paya: {e}") from e
@@ -517,6 +624,129 @@ class GroqBrain(Brain):
         if not calls and not content.strip():
             raise BrainError("empty answer")
         return BrainReply(assistant_message=assistant, tool_calls=calls, content=content)
+
+    async def _ask_gemini(self, model: str, messages: list[dict[str, Any]]) -> BrainReply:
+        """Fast Gemini REST call (supports both Vertex Express Mode AQ.* and AI Studio AIza* keys)."""
+        key = self.cfg.gemini_api_key
+        if not key:
+            raise BrainError("GEMINI_API_KEY is missing.")
+        model_id = model[len(GEMINI_PREFIX):]
+        if key.startswith("AQ."):
+            url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_id}:generateContent"
+        else:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+
+        body = _to_gemini_payload(messages, model_id)
+        http = self._get_gemini_http()
+        resp = await http.post(url, params={"key": key}, json=body)
+        if resp.status_code == 400 and "thinking" in resp.text.lower() and "thinkingConfig" in body.get("generationConfig", {}):
+            body["generationConfig"].pop("thinkingConfig", None)
+            resp = await http.post(url, params={"key": key}, json=body)
+        if resp.status_code in (401, 403):
+            self._cooldown[model] = time.monotonic() + 3600
+            raise BrainError("Gemini API key is invalid or unauthorized.")
+        if resp.status_code == 429:
+            self._cooldown[model] = time.monotonic() + 8.0
+            raise RuntimeError("Gemini rate limit (429)")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:160]}")
+
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        calls: list[ToolCall] = []
+        texts: list[str] = []
+        for part in parts:
+            if "functionCall" in part:
+                fc = part["functionCall"]
+                args = json.dumps(fc.get("args") or {}, ensure_ascii=False)
+                calls.append(ToolCall(id="gem_" + uuid.uuid4().hex[:8], name=str(fc.get("name") or ""),
+                                      arguments=args))
+            elif "text" in part:
+                texts.append(str(part["text"]))
+        content = "".join(texts)
+        assistant: dict[str, Any] = {"role": "assistant", "content": content}
+        if calls:
+            assistant["tool_calls"] = [
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                for c in calls
+            ]
+        if not calls and not content.strip():
+            raise RuntimeError("Gemini returned an empty response")
+        return BrainReply(assistant_message=assistant, tool_calls=calls, content=content)
+
+
+def _to_gemini_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    fn = tool.get("function") or {}
+    decl: dict[str, Any] = {
+        "name": fn.get("name"),
+        "description": fn.get("description", ""),
+    }
+    params = fn.get("parameters") or {}
+    if params.get("properties"):
+        decl["parameters"] = params
+    return decl
+
+
+def _to_gemini_payload(messages: list[dict[str, Any]], model_id: str) -> dict[str, Any]:
+    system_parts: list[dict[str, str]] = []
+    contents: list[dict[str, Any]] = []
+    id_to_name: dict[str, str] = {}
+
+    def append_turn(role: str, parts: list[dict[str, Any]]) -> None:
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": parts})
+
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            text = str(m.get("content") or "")
+            if text:
+                system_parts.append({"text": text})
+        elif role == "user":
+            append_turn("user", [{"text": str(m.get("content") or "")}])
+        elif role == "assistant":
+            parts: list[dict[str, Any]] = []
+            text = str(m.get("content") or "")
+            if text:
+                parts.append({"text": text})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                tc_id = str(tc.get("id") or "")
+                if tc_id and name:
+                    id_to_name[tc_id] = name
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    args = {}
+                parts.append({"functionCall": {"name": name, "args": args}})
+            append_turn("model", parts)
+        elif role == "tool":
+            tc_id = str(m.get("tool_call_id") or "")
+            fn_name = id_to_name.get(tc_id, "tool")
+            append_turn("user", [{"functionResponse": {
+                "name": fn_name,
+                "response": {"result": str(m.get("content") or "")},
+            }}])
+
+    gen_cfg: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": 512}
+    if "2.5" in model_id:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+    payload: dict[str, Any] = {
+        "contents": contents,
+        "tools": [{"functionDeclarations": [_to_gemini_tool(t) for t in TOOLS]}],
+        "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+        "generationConfig": gen_cfg,
+    }
+    if system_parts:
+        payload["systemInstruction"] = {"parts": system_parts}
+    return payload
 
 
 def _to_ollama(m: dict[str, Any]) -> dict[str, Any]:

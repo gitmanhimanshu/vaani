@@ -40,6 +40,11 @@ class Config:
     # free-tier limit on Groq, so the next one can answer at once instead of waiting.
     groq_fallback_models: tuple[str, ...] = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
     groq_reasoning_effort: str = "medium"   # "low" made gpt-oss-120b write broken tool calls
+    # Fast Gemini fallback (Vertex Express Mode AQ.* or Google AI Studio AIza* key)
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    # Shift from Groq to Gemini after this many seconds (or immediately on rate-limit/error)
+    groq_fast_fallback_seconds: float = 1.0
 
     sarvam_api_key: str = ""
     sarvam_stt_model: str = "saaras:v4"
@@ -51,6 +56,8 @@ class Config:
     sarvam_tts_pace: float = 1.0        # 0.5 (slow) to 2.0 (fast); JARVIS style sounds best ~0.9
     # How Leo talks: "jarvis" (calm, formal, calls the user "सर") or "friend" (warm, casual)
     persona: str = "friend"
+    # Spoken reply language: "english" or "hindi" (Config default stays hindi for legacy tests)
+    reply_language: str = "hindi"
     # Local models (Ollama) used in GROQ_FALLBACK_MODELS as "local:<name>", e.g. local:qwen3.5:4b
     local_llm_url: str = "http://127.0.0.1:11434/v1"
     # Effect on the spoken voice: "jarvis" (light digital AI sound) or "none"
@@ -88,6 +95,10 @@ class Config:
     @property
     def groq_models(self) -> list[str]:
         out = [self.groq_model]
+        if self.gemini_api_key and self.gemini_model:
+            gem = self.gemini_model if self.gemini_model.startswith("gemini:") else f"gemini:{self.gemini_model}"
+            if gem not in out:
+                out.append(gem)
         out += [m for m in self.groq_fallback_models if m and m not in out]
         return out
 
@@ -102,15 +113,19 @@ def load_config() -> Config:
             if m.strip()
         ),
         groq_reasoning_effort=os.getenv("GROQ_REASONING_EFFORT", "medium").strip(),
+        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        groq_fast_fallback_seconds=_float("GROQ_FAST_FALLBACK_SECONDS", 1.0),
         sarvam_api_key=os.getenv("SARVAM_API_KEY", "").strip(),
         sarvam_stt_model=os.getenv("SARVAM_STT_MODEL", "saaras:v4").strip(),
         sarvam_stt_mode=os.getenv("SARVAM_STT_MODE", "translit").strip(),
         sarvam_stt_language=os.getenv("SARVAM_STT_LANGUAGE", "hi-IN").strip(),
         sarvam_tts_model=os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip(),
         sarvam_tts_speaker=os.getenv("SARVAM_TTS_SPEAKER", "rahul").strip(),
-        sarvam_tts_language=os.getenv("SARVAM_TTS_LANGUAGE", "hi-IN").strip(),
+        sarvam_tts_language=os.getenv("SARVAM_TTS_LANGUAGE", "en-IN").strip(),
         sarvam_tts_pace=_float("SARVAM_TTS_PACE", 1.0),
         persona=os.getenv("PERSONA", "friend").strip().lower(),
+        reply_language=os.getenv("REPLY_LANGUAGE", "english").strip().lower(),
         local_llm_url=os.getenv("LOCAL_LLM_URL", "http://127.0.0.1:11434/v1").strip(),
         voice_effect=os.getenv("VOICE_EFFECT", "none").strip().lower(),
         assistant_name=os.getenv("ASSISTANT_NAME", "Leo").strip() or "Leo",

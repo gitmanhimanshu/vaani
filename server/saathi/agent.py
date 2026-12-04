@@ -70,10 +70,13 @@ def add_sir(text: str) -> str:
             return new + text[len(start):]
     return text
 NOT_SENT_SAY = "जी, ये भेज नहीं पाया। आप एक बार स्क्रीन देख लीजिए।"
+NOT_SENT_SAY_EN = "I couldn't send that. Please check the screen."
 
 ACKS = ["जी, अभी करता हूँ।", "जी, एक सेकंड।", "जी ज़रूर, करता हूँ।", "जी, देखता हूँ।"]
+ACKS_EN = ["Right away.", "One moment.", "On it.", "Checking now."]
 # When the user asked to read something out, say so ("I'm reading it")
 READ_ACKS = ["जी, पढ़कर सुनाता हूँ।", "जी, एक सेकंड, पढ़ रहा हूँ।", "जी, देखकर बताता हूँ।"]
+READ_ACKS_EN = ["Reading it now.", "One moment, checking that."]
 _READ_WORDS = re.compile(
     r"\b(padh\w*|parh\w*|sunao|suna\s*do|read|kya\s+likha|kya\s+bhej\w*|last\s+message|"
     r"messages?\s+bata\w*|msg\s+bata\w*)\b|पढ़|पढ|सुनाओ|क्या लिखा",
@@ -136,10 +139,17 @@ class Agent:
     def _on_pc(self, audio: str | None) -> bool:
         return bool(audio) and self.pc is not None and self.pc.available and self.cfg.speak_on == "pc"
 
+    def _is_en(self) -> bool:
+        return (self.cfg.reply_language or "hindi").strip().lower() == "english"
+
     async def say(self, phone: PhoneLink, text: str, cache: bool = False) -> float:
         """Speaks text (PC speakers or phone). Returns roughly how long it will play (seconds)."""
         if self.cfg.persona == "jarvis":
-            text = add_sir(text)
+            if self._is_en():
+                if "sir" not in text.lower():
+                    text = text.rstrip(".") + ", sir." if text.endswith(".") else f"{text}, sir."
+            else:
+                text = add_sir(text)
         self.last_spoken = text
         if cache and text in self._cache:
             audio = self._cache[text]
@@ -177,18 +187,21 @@ class Agent:
     async def run(self, task: str, phone: PhoneLink, convo: Conversation | None = None,
                   device: str = "android") -> bool:
         """Runs one task to the end. Returns True on success."""
-        guard = Guard()
+        en = self._is_en()
+        guard = Guard(language=self.cfg.reply_language)
         ack_task: asyncio.Task | None = None
         app = ""
         try:
-            await phone.status("Screen dekh raha hoon...")
+            await phone.status("Reading screen..." if en else "Screen dekh raha hoon...")
             obs = await phone.act("observe", {}, timeout=self.cfg.action_timeout)
             screen = obs.screen
             app = str(screen.get("app") or "")
             recent = convo.context() if convo else ""
             head = f"RECENT:\n{recent}\n\n" if recent else ""
             messages: list[dict[str, Any]] = [
-                {"role": "system", "content": system_prompt(self.cfg.persona, self.cfg.assistant_name, device)},
+                {"role": "system", "content": system_prompt(
+                    self.cfg.persona, self.cfg.assistant_name, device, self.cfg.reply_language
+                )},
                 {"role": "user", "content": f"{head}TIME: {now_text()}\nTASK: {task}\n\n"
                                             f"{format_screen(screen)}"},
             ]
@@ -196,11 +209,13 @@ class Agent:
             acked = False
             unsent_warned = False
             unliked_warned = False
-            acks = READ_ACKS if is_read_request(task) else ACKS
+            acks = (READ_ACKS_EN if is_read_request(task) else ACKS_EN) if en else (
+                READ_ACKS if is_read_request(task) else ACKS
+            )
             ack_task = asyncio.create_task(self._ack_later(phone, acks))
 
             for step in range(1, self.cfg.max_steps + 1):
-                await phone.status(f"Step {step}: soch raha hoon...")
+                await phone.status(f"Step {step}: thinking..." if en else f"Step {step}: soch raha hoon...")
                 reply = await self.brain.next(messages, on_status=phone.status)
                 messages.append(reply.assistant_message)
 
@@ -216,7 +231,7 @@ class Agent:
                         ack_task.cancel()   # instant answer: no "ok" needed
 
                 if first is None:
-                    text = reply.content.strip() or "हो गया।"
+                    text = reply.content.strip() or ("Done." if en else "हो गया।")
                     return await self._end(phone, convo, task, text[:300], True, app)
 
                 call = first
@@ -239,8 +254,9 @@ class Agent:
                             unsent_warned = True
                             messages.append(_tool_msg(call.id, NOT_SENT_YET))
                             continue
-                        return await self._end(phone, convo, task, NOT_SENT_SAY, False, app)
-                    text = str(args.get("say") or ("हो गया।" if ok else "ये नहीं हो पाया।"))
+                        return await self._end(phone, convo, task, NOT_SENT_SAY_EN if en else NOT_SENT_SAY, False, app)
+                    fallback_say = ("Done." if ok else "I couldn't complete that.") if en else ("हो गया।" if ok else "ये नहीं हो पाया।")
+                    text = str(args.get("say") or fallback_say)
                     return await self._end(phone, convo, task, text, ok, app)
 
                 if call.name == "read_screen":
@@ -262,11 +278,14 @@ class Agent:
                 if decision.confirm_question:
                     question = decision.confirm_question
                     if self.cfg.persona == "jarvis":
-                        question = "सर, " + question
+                        question = ("Sir, " + question) if en else ("सर, " + question)
                     await phone.status(question)
                     yes = await self.ask(phone, question)
                     if not yes:
-                        return await self._end(phone, convo, task, "जी ठीक है, नहीं किया।", False, app)
+                        return await self._end(
+                            phone, convo, task,
+                            "Understood, cancelled." if en else "जी ठीक है, नहीं किया।", False, app
+                        )
 
                 await phone.status(_describe(call.name, args))
                 el = find_element(screen, args.get("element_id")) or {}
@@ -285,17 +304,28 @@ class Agent:
 
                 sigs.append(signature(screen))
                 if len(sigs) >= STUCK_LIMIT and len(set(sigs[-STUCK_LIMIT:])) == 1 and call.name != "wait":
-                    return await self._end(phone, convo, task,
-                                           "यहाँ कुछ अटक गया है, आप एक बार स्क्रीन देख लीजिए।", False, app)
+                    return await self._end(
+                        phone, convo, task,
+                        "I seem to be stuck here. Please check the screen." if en
+                        else "यहाँ कुछ अटक गया है, आप एक बार स्क्रीन देख लीजिए।", False, app
+                    )
 
-            return await self._end(phone, convo, task, "ये काम बहुत लंबा खिंच गया, इसलिए मैंने रोक दिया।",
-                                   False, app)
+            return await self._end(
+                phone, convo, task,
+                "This task took too many steps, so I stopped." if en
+                else "ये काम बहुत लंबा खिंच गया, इसलिए मैंने रोक दिया।",
+                False, app
+            )
 
         except (BrainError, PhoneError) as e:
             log.warning("task failed: %s", e)
             await phone.send({"type": "error", "text": str(e)})
-            return await self._end(phone, convo, task, "माफ़ कीजिए, कुछ गड़बड़ हो गई। एक बार फिर बोलिए।",
-                                   False, app)
+            return await self._end(
+                phone, convo, task,
+                "Sorry, something went wrong. Please say that again." if en
+                else "माफ़ कीजिए, कुछ गड़बड़ हो गई। एक बार फिर बोलिए।",
+                False, app
+            )
         finally:
             if ack_task and not ack_task.done():
                 ack_task.cancel()

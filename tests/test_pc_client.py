@@ -702,6 +702,73 @@ def test_offline_end_to_end_voice_pipeline_and_dual_devices():
     assert "operate their Android phone" in brain.prompts[-1]
 
 
+def test_groq_fast_fallback_to_gemini_and_english_talking():
+    import asyncio
+    import httpx
+    from saathi.brain import GroqBrain, _to_gemini_payload, system_prompt
+    from saathi.config import Config
+    from saathi.guard import Guard
+
+    # English prompt & guard
+    en_prompt = system_prompt("jarvis", "Jarvis", device="windows", language="english")
+    assert "Write ONLY in clear, natural, concise English" in en_prompt
+    assert 'Address the user as "sir"' in en_prompt
+    g = Guard(language="english")
+    g.last_typed_text = "hello"
+    d = g.check("tap", {"element_id": 1}, {"app": "whatsapp", "elements": [{"id": 1, "text": "Send", "click": True}]})
+    assert d.confirm_question == 'Should I send the message "hello"?'
+
+    # Gemini payload conversion (disables thinking for 2.5 models)
+    payload = _to_gemini_payload([
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "open notepad"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "open_app", "arguments": '{"app_name":"Notepad"}'}}
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "RESULT: OK"},
+    ], "gemini-2.5-flash")
+    assert payload["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
+    assert payload["contents"][1]["parts"][0]["functionCall"]["name"] == "open_app"
+    assert payload["contents"][2]["parts"][0]["functionResponse"]["name"] == "open_app"
+
+    # Fast shift from slow Groq -> Gemini (Vertex Express Mode AQ.* URL check with fake transport)
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url).split("?")[0])
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "finish", "args": {"success": True, "say": "Done, sir."}}}
+            ]}}]
+        })
+
+    cfg = Config(
+        groq_api_key="fake-groq",
+        gemini_api_key="AQ.fake-test-key",
+        gemini_model="gemini-2.5-flash",
+        groq_fast_fallback_seconds=0.05,
+    )
+    assert cfg.groq_models[1] == "gemini:gemini-2.5-flash"
+
+    brain = GroqBrain(cfg)
+    brain._gemini_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    class SlowGroqCompletions:
+        async def create(self, **_kw):
+            await asyncio.sleep(0.5)
+
+    class FakeGroqClient:
+        class chat:
+            completions = SlowGroqCompletions()
+
+    brain._client = FakeGroqClient()  # type: ignore[assignment]
+    reply = asyncio.run(brain.next([{"role": "user", "content": "hello"}]))
+    assert brain.last_model == "gemini:gemini-2.5-flash"
+    assert reply.tool_calls[0].name == "finish"
+    assert "aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent" in seen_urls[0]
+
+
+
 
 
 

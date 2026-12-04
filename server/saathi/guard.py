@@ -91,7 +91,8 @@ def is_risky_label(label: str) -> bool:
 
 
 class Guard:
-    def __init__(self) -> None:
+    def __init__(self, language: str = "hindi") -> None:
+        self.language = (language or "hindi").strip().lower()
         self.last_typed_text: str | None = None
         self.sharing = False                    # the share list of a post/reel is open
         self.last_tapped: str | None = None     # e.g. the person picked in the share list
@@ -163,11 +164,25 @@ class Guard:
             if label and self.sharing and any(_contains_word(label, w) for w in _SHARE_ELSEWHERE):
                 short = label.split(" / ")[0][:40]
                 self.send_tapped = True   # handed to another app after the user's yes
-                return Decision(True, confirm_question=f"Kya main ise \"{short}\" pe share karun?")
+                q = f'Should I share this to "{short}"?' if self.language == "english" else f'Kya main ise "{short}" pe share karun?'
+                return Decision(True, confirm_question=q)
             if label and is_risky_label(label):
-                short = label.split(" / ")[0][:40] or "yeh button"
+                short = label.split(" / ")[0][:40] or ("this button" if self.language == "english" else "yeh button")
                 is_send = _contains_word(label, "send") or "भेज" in label
-                if self.sharing and is_send:
+                if self.language == "english":
+                    if self.sharing and is_send:
+                        who = (self.last_tapped or "").split(" / ")[0][:40]
+                        q = f'Should I send this to "{who}"?' if who else "Should I send this?"
+                        self.send_tapped = True
+                    elif self.last_typed_text and is_send:
+                        q = f'Should I send the message "{self.last_typed_text[:120]}"?'
+                        self.send_tapped = True
+                    elif is_send:
+                        q = "Should I send this?"
+                        self.send_tapped = True
+                    else:
+                        q = f'Should I tap "{short}"?'
+                elif self.sharing and is_send:
                     who = (self.last_tapped or "").split(" / ")[0][:40]
                     q = f"Ye \"{who}\" ko bhej doon?" if who else "Ye bhej doon?"
                     self.send_tapped = True   # a "no" ends the task, so this only counts after "yes"
