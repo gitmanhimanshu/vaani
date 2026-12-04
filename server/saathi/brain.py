@@ -212,6 +212,10 @@ Windows PC rules:
   https://www.google.com/search?q=<query> (use + for spaces), https://www.cricbuzz.com,
   https://claude.ai. Then tap links/buttons, type_text into search/prompt boxes, press_enter (or
   hotkey "ctrl+enter" / tap Send), scroll, and use read_screen to read scores or AI answers.
+- Live cricket scores, news, and weather: do NOT just say you cannot see the internet—immediately
+  call open_url (https://www.cricbuzz.com for cricket, https://news.google.com or
+  https://www.google.com/search?q=<query> for news/weather), then use read_screen (and tap/scroll
+  if needed) to read out the live score or top headlines.
 - Play a song or video on YouTube: call open_url with
   https://www.youtube.com/results?search_query=<song> (use + for spaces), then tap the first real
   video result (skip ads, Sponsored and Shorts). As soon as the video starts playing, call finish.
