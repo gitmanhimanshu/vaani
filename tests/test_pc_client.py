@@ -540,5 +540,168 @@ def test_server_windows_prompt_guard_and_ws_device():
     assert any(e.get("type") == "phone" and e.get("device") == "windows" and e.get("connected") for e in ui_events)
 
 
+# ---------------------------------------------------------------------------
+# M6: Offline end-to-end voice -> server -> pc_client -> dual-device checks
+# ---------------------------------------------------------------------------
+
+
+def test_offline_end_to_end_voice_pipeline_and_dual_devices():
+    import base64
+    import json
+    from fastapi.testclient import TestClient
+    from pc_client.__main__ import PcClient
+    from pc_client.actions import ActionExecutor
+    from pc_client.listener import feed_wav_through_segmenter
+    from saathi.brain import Brain, BrainReply, ToolCall
+    from saathi.config import Config
+    from saathi.main import create_app
+    from saathi.voice import SarvamVoice
+
+    utterances = feed_wav_through_segmenter(REPO_DIR / "tests" / "data" / "sample_speech.wav")
+    assert len(utterances) == 1
+    wav_bytes, _ = utterances[0]
+
+    class TranscriptVoice(SarvamVoice):
+        @property
+        def enabled(self) -> bool:
+            return True
+
+        async def transcribe(self, _wav: bytes) -> str:
+            return "Jarvis, Notepad kholo aur PowerShell blocked check"
+
+        async def synthesize(self, _text: str):
+            return None
+
+    class E2EBrain(Brain):
+        def __init__(self):
+            self.steps = [
+                ("open_app", {"app_name": "Notepad"}),
+                ("type_text", {"element_id": 1, "text": "aaj ki meeting 5 baje hai"}),
+                ("open_app", {"app_name": "PowerShell"}),
+                ("finish", {"success": True, "say": "जी सर, Notepad खोलकर लिख दिया। PowerShell बंद है।"}),
+            ]
+            self.prompts: list[str] = []
+
+        async def next(self, messages, on_status=None):
+            self.prompts.append(messages[0]["content"])
+            name, args = self.steps.pop(0)
+            call = ToolCall(id=f"s{len(self.prompts)}", name=name, arguments=json.dumps(args))
+            return BrainReply(
+                assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call.id, "type": "function", "function": {"name": name, "arguments": call.arguments}}
+                ]},
+                tool_calls=[call],
+            )
+
+    typed_values: list[str] = []
+
+    class FakeValue:
+        IsReadOnly = False
+        Value = ""
+
+        def SetValue(self, v):
+            self.Value = v
+            typed_values.append(v)
+
+    desktop_tree = FakeControl(
+        "WindowControl",
+        name="Program Manager",
+        bounds=(0, 0, 1920, 1080),
+        children=[
+            FakeControl("ListItemControl", name="Recycle Bin", bounds=(10, 10, 80, 80)),
+            FakeControl("ListItemControl", name="Chrome", bounds=(10, 90, 80, 160)),
+            FakeControl("ButtonControl", name="Start", bounds=(0, 1040, 48, 1080)),
+        ],
+    )
+    notepad_tree = FakeControl(
+        "WindowControl",
+        name="Untitled - Notepad",
+        bounds=(0, 0, 800, 600),
+        children=[
+            FakeControl("EditControl", name="Text Editor", bounds=(10, 40, 790, 590), patterns={"ValuePattern": FakeValue()}),
+            FakeControl("ButtonControl", name="File", bounds=(10, 10, 50, 30)),
+            FakeControl("ButtonControl", name="Edit", bounds=(60, 10, 100, 30)),
+        ],
+    )
+    opened_notepad = [False]
+
+    def fake_fg():
+        if opened_notepad[0]:
+            return notepad_tree, "notepad", "Untitled - Notepad", 0
+        return desktop_tree, "explorer", "Program Manager", 0
+
+    def fake_launch(app_id: str):
+        if "Notepad" in app_id:
+            opened_notepad[0] = True
+
+    reader = ScreenReader(foreground_fn=fake_fg)
+    ex = ActionExecutor(
+        reader=reader,
+        apps_fn=lambda: FAKE_APPS,
+        launch_fn=fake_launch,
+        sleep_fn=lambda _: None,
+        focus_fn=lambda _n, _t: None,
+    )
+    pc_client = PcClient(executor=ex, use_mic=False, printer=lambda _s: None)
+
+    cfg = Config(groq_api_key="x", smart_turn=False, token="tok", persona="jarvis", assistant_name="Jarvis")
+    brain = E2EBrain()
+    app = create_app(cfg, brain=brain, voice=TranscriptVoice(cfg))
+
+    async def drive_msg(ws, msg):
+        out = []
+
+        async def send_json(payload):
+            out.append(payload)
+
+        await pc_client.handle_message(msg, send_json)
+        for p in out:
+            ws.send_json(p)
+
+    import asyncio
+
+    with TestClient(app) as client:
+        # Connect Android phone first, then Windows PC simultaneously
+        with client.websocket_connect("/ws?token=tok") as phone_ws:
+            phone_ws.send_json({"type": "hello", "device": "android"})
+            assert phone_ws.receive_json()["type"] == "status"
+
+            with client.websocket_connect("/ws?token=tok") as pc_ws:
+                pc_ws.send_json({"type": "hello", "device": "windows"})
+                pc_ws.send_json({
+                    "type": "audio",
+                    "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                    "handsfree": True,
+                    "wake": True,
+                    "during_speech": False,
+                })
+                events = []
+                while True:
+                    msg = pc_ws.receive_json()
+                    events.append(msg)
+                    if msg["type"] == "action":
+                        asyncio.run(drive_msg(pc_ws, msg))
+                    elif msg["type"] == "done":
+                        break
+
+            # Phone still responds on its own session with Android prompt
+            brain.steps = [("finish", {"success": True, "say": "जी सर।"})]
+            phone_ws.send_json({"type": "command", "text": "hello"})
+            while True:
+                pmsg = phone_ws.receive_json()
+                if pmsg["type"] == "action":
+                    phone_ws.send_json({"type": "observation", "action_id": pmsg["id"],
+                                        "result": "OK", "screen": {"app": "com.whatsapp", "elements": []}})
+                elif pmsg["type"] == "done":
+                    break
+
+    pc_client.close()
+    assert typed_values == ["aaj ki meeting 5 baje hai"]
+    assert any(e["type"] == "speak" and "Notepad" in e["text"] for e in events)
+    assert "Windows PC rules:" in brain.prompts[0]
+    assert "operate their Android phone" in brain.prompts[-1]
+
+
+
 
 
