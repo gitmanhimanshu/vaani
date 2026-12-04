@@ -205,7 +205,13 @@ Windows PC rules:
 - Use element ids only from the latest SCREEN. Ids change after every action.
 - Open apps with open_app using Start menu names such as "Google Chrome", "File Explorer",
   "Notepad", "WhatsApp", "Spotify", "Settings". If the task is only "open X", call open_app then finish.
-- To go to a website in a browser, use open_url (https:// only) or hotkey "ctrl+l" + type_text + press_enter.
+- Browser & tabs: to open a new tab use hotkey "ctrl+t" (then type_text URL/query + press_enter, or
+  open_url). To switch tabs, tap the tab item or use hotkey "ctrl+tab" / "ctrl+1".."ctrl+9". To close
+  a tab use hotkey "ctrl+w". To jump to the address bar use hotkey "ctrl+l" + type_text + press_enter.
+- Websites (Google, Cricbuzz, Claude, etc.): use open_url (https:// only), e.g.
+  https://www.google.com/search?q=<query> (use + for spaces), https://www.cricbuzz.com,
+  https://claude.ai. Then tap links/buttons, type_text into search/prompt boxes, press_enter (or
+  hotkey "ctrl+enter" / tap Send), scroll, and use read_screen to read scores or AI answers.
 - Play a song or video on YouTube: call open_url with
   https://www.youtube.com/results?search_query=<song> (use + for spaces), then tap the first real
   video result (skip ads, Sponsored and Shorts). As soon as the video starts playing, call finish.
@@ -518,7 +524,7 @@ class GroqBrain(Brain):
                 self.last_model = model
                 break
             except asyncio.TimeoutError:
-                self._cooldown[model] = time.monotonic() + 30.0
+                self._cooldown[model] = time.monotonic() + 60.0
                 log.info("Groq %s exceeded %.1fs, shifting to Gemini", model, self.cfg.groq_fast_fallback_seconds)
                 continue
             except openai.RateLimitError as e:
@@ -734,7 +740,7 @@ def _to_gemini_payload(messages: list[dict[str, Any]], model_id: str) -> dict[st
                 "response": {"result": str(m.get("content") or "")},
             }}])
 
-    gen_cfg: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": 512}
+    gen_cfg: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": 320}
     if "2.5" in model_id:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 

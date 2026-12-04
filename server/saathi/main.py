@@ -44,7 +44,7 @@ from .voice_commands import ends_unfinished, is_hard_stop, is_stop, set_wake_nam
 log = logging.getLogger("saathi.server")
 
 FOLLOW_UP_SECONDS = 10      # after "Leo" alone, the next sentence is taken as the command
-TURN_WAIT = 1.5             # user paused mid-sentence: wait this long for them to go on
+TURN_WAIT = 0.9             # user paused mid-sentence: wait this long for them to go on
 TURN_WAIT_SPEAKING = 15.0   # ...or this long once the phone says they started speaking again
 UNFINISHED_P = 0.05         # Smart Turn "finished" probability below this = clearly not finished
 FOLLOW_UP_MIN_WORDS = 3     # a follow-up said over Leo's voice must be at least this long

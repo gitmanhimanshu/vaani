@@ -262,20 +262,21 @@ def build_screen(
         return screen, {}
 
     deadline = time.monotonic() + max(0.1, timeout)
-    max_candidates = max_elements * 3
-    candidates: list[tuple[bool, dict[str, Any], Any, tuple[int, int, int, int]]] = []
+    max_candidates = max_elements * 5
+    candidates: list[tuple[int, bool, dict[str, Any], Any, tuple[int, int, int, int]]] = []
     interactive_count = 0
 
-    def walk(node: Any, depth: int) -> None:
+    def walk(node: Any, depth: int, in_doc: bool) -> None:
         nonlocal interactive_count
         if depth > max_depth or len(candidates) >= max_candidates:
             return
-        if interactive_count >= max_elements or time.monotonic() >= deadline:
+        if interactive_count >= max_elements * 2 or time.monotonic() >= deadline:
             return
         if bool(_safe_attr(node, "IsOffscreen", False)):
             return
 
         ctype = _clean_str(_safe_attr(node, "ControlTypeName", ""))
+        now_in_doc = in_doc or (ctype in ("DocumentControl", "Document"))
         bounds = _bounds_tuple(node)
         is_root = depth == 0
 
@@ -286,8 +287,11 @@ def build_screen(
             auto_id = _clean_str(_safe_attr(node, "AutomationId", ""))
 
             val_str, has_vp, vp_ro = ("", False, False) if is_pwd else _read_value(node, ctype)
-            is_edit = (ctype in EDIT_TYPES and not vp_ro) or (
-                ctype in COMBO_OR_DOC_TYPES and has_vp and not vp_ro
+            has_text_edit = _get_pattern(node, "TextEditPattern") is not None
+            is_edit = (
+                (ctype in EDIT_TYPES and not vp_ro)
+                or (ctype in COMBO_OR_DOC_TYPES and ((has_vp and not vp_ro) or (not has_vp and has_text_edit)))
+                or has_text_edit
             )
 
             invoke_p = _get_pattern(node, "InvokePattern")
@@ -356,7 +360,17 @@ def build_screen(
                     item["res"] = auto_id[:80]
                 item["b"] = f"{bounds[0]},{bounds[1]},{bounds[2]},{bounds[3]}"
 
-                candidates.append((is_interactive, item, node, bounds))
+                # Track whether it is an edit, tab/page interactive control, other interactive, or plain text
+                if is_edit:
+                    tier = 0
+                elif is_interactive and (now_in_doc or ctype in ("TabItemControl", "TabItem")):
+                    tier = 1
+                elif is_interactive:
+                    tier = 2
+                else:
+                    tier = 3
+
+                candidates.append((tier, now_in_doc, item, node, bounds))
                 if is_interactive:
                     interactive_count += 1
 
@@ -365,18 +379,23 @@ def build_screen(
         except Exception:
             return
         for child in children:
-            if len(candidates) >= max_candidates or interactive_count >= max_elements:
+            if len(candidates) >= max_candidates or interactive_count >= max_elements * 2:
                 break
             if time.monotonic() >= deadline:
                 break
-            walk(child, depth + 1)
+            walk(child, depth + 1, now_in_doc)
 
-    walk(root, 0)
+    walk(root, 0, False)
 
-    # Interactive elements first (preserving tree order), then plain text, capped at max_elements.
-    interactive = [c for c in candidates if c[0]]
-    plain = [c for c in candidates if not c[0]]
-    ordered = (interactive + plain)[:max_elements]
+    # For browser windows (DocumentControl present or >40 interactive items), prioritize inputs,
+    # tabs, and page controls ahead of toolbar clutter. For small native windows, keep interactive
+    # controls in natural top-to-bottom tree order ahead of plain text.
+    has_doc = any(c[1] for c in candidates)
+    if has_doc or interactive_count > 40:
+        candidates.sort(key=lambda c: c[0])
+    else:
+        candidates.sort(key=lambda c: 0 if c[0] < 3 else 1)
+    ordered = [(c[0], c[2], c[3], c[4]) for c in candidates[:max_elements]]
 
     elements: list[dict[str, Any]] = []
     node_map: dict[int, ElementRef] = {}

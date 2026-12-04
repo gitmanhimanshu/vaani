@@ -13,10 +13,11 @@ import base64
 import json
 import logging
 import os
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from .actions import ActionExecutor
 from .config import PcConfig, load_pc_config
@@ -31,6 +32,17 @@ def build_ws_url(base_url: str, token: str) -> str:
         return base_url
     sep = "&" if "?" in base_url else "?"
     return f"{base_url}{sep}{urlencode({'token': token})}"
+
+
+def build_ui_url(ws_url: str) -> str:
+    """Derive the robotic HUD HTTP URL (http://host:port/ui) from ws://host:port/ws."""
+    parsed = urlparse(ws_url)
+    scheme = "https" if parsed.scheme == "wss" else "http"
+    host = parsed.hostname or "127.0.0.1"
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{scheme}://{host}{port}/ui"
 
 
 def _uia_thread_context():
@@ -57,11 +69,14 @@ class PcClient:
         cfg: PcConfig | None = None,
         executor: ActionExecutor | None = None,
         use_mic: bool = True,
+        open_ui: bool | None = None,
         printer: Any = print,
     ) -> None:
         self.cfg = cfg or load_pc_config()
         self.executor = executor or ActionExecutor(cfg=self.cfg)
         self.use_mic = use_mic
+        self.open_ui = self.cfg.open_ui if open_ui is None else open_ui
+        self._ui_opened = False
         self._print = printer
         self._uia_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pc-uia")
         self._listener: MicListener | None = None
@@ -207,6 +222,14 @@ class PcClient:
                     self._print(f"Connecting to {self.cfg.server_url} ...")
                     async with websockets.connect(url, max_size=8 * 1024 * 1024) as ws:
                         self._print("Connected to Jarvis server.")
+                        if self.open_ui and not self._ui_opened:
+                            self._ui_opened = True
+                            ui_url = build_ui_url(self.cfg.server_url)
+                            self._print(f"Opening Robotic HUD: {ui_url}")
+                            try:
+                                webbrowser.open(ui_url)
+                            except Exception as exc:
+                                log.debug("Could not open HUD browser: %s", exc)
                         await self.run_session(ws)
                         self._print("Disconnected from server.")
                 except asyncio.CancelledError:
@@ -222,6 +245,7 @@ class PcClient:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Jarvis Windows PC client")
     parser.add_argument("--no-mic", action="store_true", help="Run without microphone (use /ui commands)")
+    parser.add_argument("--no-ui", action="store_true", help="Do not auto-open the robotic HUD in browser")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
@@ -229,7 +253,7 @@ def main() -> None:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
-    client = PcClient(use_mic=not args.no_mic)
+    client = PcClient(use_mic=not args.no_mic, open_ui=False if args.no_ui else None)
     try:
         asyncio.run(client.run_forever())
     except KeyboardInterrupt:

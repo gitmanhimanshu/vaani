@@ -34,7 +34,7 @@ Note: `onnxruntime` must stay pinned at `1.20.1` on Windows 10.
    ```bat
    server\.venv\Scripts\python.exe -m pc_client --no-mic
    ```
-3. Open the HUD in your browser at `http://localhost:8765/ui`. The top bar will show **PC online**.
+3. On connect, `pc_client` automatically opens the robotic HUD at `http://localhost:8765/ui` in your browser (pass `--no-ui` or set `PC_OPEN_UI=false` to disable). The top bar shows **PC online**.
 
 ## Helpful checks
 
@@ -64,6 +64,7 @@ Note: `onnxruntime` must stay pinned at `1.20.1` on Windows 10.
 | `PC_VAD_SILENCE_MS` | `700` | Silence duration (ms) to end a sentence |
 | `PC_MAX_ELEMENTS` | `150` | Max UI elements sent per screen |
 | `PC_SCAN_TIMEOUT` | `1.5` | Max seconds spent walking a window's UI tree |
+| `PC_OPEN_UI` | `true` | Auto-open the robotic HUD (`/ui`) when connecting |
 
 ## Safety protections
 

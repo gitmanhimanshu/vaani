@@ -38,6 +38,13 @@ def _float(name: str, default: float) -> float:
         return default
 
 
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _mic_device(raw: str | None) -> int | str | None:
     if raw is None or not raw.strip():
         return None
@@ -83,9 +90,12 @@ class PcConfig:
     max_depth: int = 35
 
     # Post-action settle times (seconds)
-    settle_open_app: float = 2.0
-    settle_type_text: float = 0.4
-    settle_default: float = 0.8
+    settle_open_app: float = 1.4
+    settle_type_text: float = 0.25
+    settle_default: float = 0.5
+
+    # Automatically open the robotic HUD (/ui) in the browser on connect
+    open_ui: bool = True
 
     # WebSocket reconnect delay (seconds)
     reconnect_delay: float = 3.0
@@ -107,8 +117,9 @@ def load_pc_config(env_path: Path | None = None) -> PcConfig:
         max_elements=_int("PC_MAX_ELEMENTS", 150),
         scan_timeout=_float("PC_SCAN_TIMEOUT", 1.5),
         max_depth=_int("PC_MAX_DEPTH", 35),
-        settle_open_app=_float("PC_SETTLE_OPEN_APP", 2.0),
-        settle_type_text=_float("PC_SETTLE_TYPE", 0.4),
-        settle_default=_float("PC_SETTLE_DEFAULT", 0.8),
+        settle_open_app=_float("PC_SETTLE_OPEN_APP", 1.4),
+        settle_type_text=_float("PC_SETTLE_TYPE", 0.25),
+        settle_default=_float("PC_SETTLE_DEFAULT", 0.5),
+        open_ui=_bool("PC_OPEN_UI", True),
         reconnect_delay=_float("PC_RECONNECT_DELAY", 3.0),
     )

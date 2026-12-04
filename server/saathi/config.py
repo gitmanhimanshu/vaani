@@ -138,7 +138,7 @@ def load_config() -> Config:
         speak_on=os.getenv("SPEAK_ON", "phone").strip().lower(),
         follow_up_seconds=_float("FOLLOW_UP_SECONDS", 8.0),
         awake_minutes=_float("AWAKE_MINUTES", 0.0),
-        say_ok_first=_bool("SAY_OK_FIRST", True),
+        say_ok_first=_bool("SAY_OK_FIRST", False),
         memory_turns=_int("MEMORY_TURNS", 4),
         smart_turn=_bool("SMART_TURN", True),
     )

@@ -405,17 +405,27 @@ class ActionExecutor:
         auto.Click(cx, cy)
         return "OK (clicked)"
 
-    def _focus_element(self, ctrl: Any, bounds: tuple[int, int, int, int]) -> None:
-        if hasattr(ctrl, "SetFocus"):
+    def _focus_element(self, ctrl: Any, bounds: tuple[int, int, int, int], click_first: bool = False) -> None:
+        if not click_first and hasattr(ctrl, "SetFocus"):
             try:
                 ctrl.SetFocus()
                 return
             except Exception:
                 pass
         l, t, r, b = bounds
-        import uiautomation as auto
+        if os.name == "nt":
+            try:
+                import uiautomation as auto
 
-        auto.Click((l + r) // 2, (t + b) // 2)
+                auto.Click((l + r) // 2, (t + b) // 2)
+                return
+            except Exception:
+                pass
+        if hasattr(ctrl, "SetFocus"):
+            try:
+                ctrl.SetFocus()
+            except Exception:
+                pass
 
     def _type_text(self, element_id: int, text: str) -> str:
         ref = self.reader.get_element(element_id)
@@ -437,7 +447,8 @@ class ActionExecutor:
             except Exception:
                 pass
 
-        # Clipboard paste fallback (required for Hindi/Unicode and rich web/document editors)
+        # Clipboard paste fallback (required for Hindi/Unicode and rich web/document editors like Claude)
+        self._focus_element(ctrl, ref.bounds, click_first=True)
         old_clip = _get_clipboard_text()
         if not _set_clipboard_text(text):
             return "ERROR: could not copy text to clipboard"
@@ -459,7 +470,7 @@ class ActionExecutor:
             return "BLOCKED: password field"
 
         ctrl = ref.control
-        self._focus_element(ctrl, ref.bounds)
+        self._focus_element(ctrl, ref.bounds, click_first=True)
         self._hotkey_fn("ctrl+v")
         self._sleep(0.1)
 

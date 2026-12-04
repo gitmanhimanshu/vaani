@@ -93,9 +93,12 @@ ALLOWED_HOTKEYS: frozenset[str] = frozenset({
     "ctrl+h",
     "ctrl+j",
     "ctrl+d",
+    "ctrl+enter",
+    "shift+enter",
     "ctrl+shift+t",
     "ctrl+tab",
     "ctrl+shift+tab",
+    *(f"ctrl+{i}" for i in range(1, 10)),
     # Volume and media
     "volume_up",
     "volume_down",

@@ -768,6 +768,57 @@ def test_groq_fast_fallback_to_gemini_and_english_talking():
     assert "aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent" in seen_urls[0]
 
 
+def test_chrome_tabs_claude_contenteditable_and_ui_url():
+    from pc_client.__main__ import build_ui_url
+    from pc_client.safety import check_pc_action
+
+    assert build_ui_url("ws://127.0.0.1:8765/ws") == "http://127.0.0.1:8765/ui"
+    assert check_pc_action("hotkey", {"keys": "ctrl+1"}, {"app": "chrome"}) is None
+    assert check_pc_action("hotkey", {"keys": "ctrl+enter"}, {"app": "chrome"}) is None
+    assert check_pc_action("hotkey", {"keys": "shift+enter"}, {"app": "chrome"}) is None
+
+    # Chrome with toolbar clutter + TabItems + Claude contenteditable DocumentControl (TextEditPattern)
+    toolbar_btns = [
+        FakeControl("ButtonControl", name=f"Bookmark {i}", bounds=(i * 20, 40, i * 20 + 18, 60))
+        for i in range(50)
+    ]
+    tree = FakeControl(
+        "WindowControl",
+        name="Claude - Google Chrome",
+        bounds=(0, 0, 1920, 1080),
+        children=[
+            FakeControl("TabItemControl", name="Cricbuzz", bounds=(10, 5, 120, 35)),
+            FakeControl("TabItemControl", name="Claude", bounds=(125, 5, 240, 35)),
+            *toolbar_btns,
+            FakeControl(
+                "DocumentControl",
+                name="Claude",
+                bounds=(0, 80, 1920, 1080),
+                patterns={"ValuePattern": FakePattern(Value="https://claude.ai", IsReadOnly=True)},
+                children=[
+                    FakeControl(
+                        "DocumentControl",
+                        name="Write your prompt to Claude",
+                        bounds=(400, 800, 1400, 900),
+                        patterns={"TextEditPattern": FakePattern()},
+                    ),
+                    FakeControl("ButtonControl", name="Send Message", bounds=(1410, 820, 1460, 880)),
+                ],
+            ),
+        ],
+    )
+
+    screen, _ = build_screen(tree, app="chrome", title="Claude - Google Chrome", max_elements=60)
+    elems = screen["elements"]
+    # Input box (Claude prompt) must appear first (id=1), before toolbar clutter
+    assert elems[0]["text"] == "Write your prompt to Claude"
+    assert elems[0]["edit"] is True
+    # Tabs & page buttons must appear before Bookmark toolbar clutter
+    names = [e.get("text", "") for e in elems[:10]]
+    assert "Cricbuzz" in names and "Claude" in names and "Send Message" in names
+
+
+
 
 
 
