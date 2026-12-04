@@ -393,3 +393,81 @@ def test_listener_wav_produces_one_valid_sentence():
     assert silence_out == []
 
 
+# ---------------------------------------------------------------------------
+# M4: __main__.py protocol & config
+# ---------------------------------------------------------------------------
+
+
+def test_pc_client_protocol_hello_and_observation(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from pc_client.__main__ import PcClient, build_ws_url
+    from pc_client.actions import ActionExecutor
+    from pc_client.config import load_saathi_token
+
+    # Verify token loading reads SAATHI_TOKEN from .env in memory
+    monkeypatch.delenv("SAATHI_TOKEN", raising=False)
+    fake_env = tmp_path / ".env"
+    fake_env.write_text("GROQ_API_KEY=should_not_matter\nSAATHI_TOKEN=secret_tok_123\n", encoding="utf-8")
+    assert load_saathi_token(fake_env) == "secret_tok_123"
+    assert build_ws_url("ws://127.0.0.1:8765/ws", "secret_tok_123") == "ws://127.0.0.1:8765/ws?token=secret_tok_123"
+
+    tree = FakeControl(
+        "WindowControl",
+        name="Notepad",
+        bounds=(0, 0, 800, 600),
+        children=[
+            FakeControl("ButtonControl", name="File", bounds=(10, 10, 50, 30)),
+            FakeControl("ButtonControl", name="Edit", bounds=(60, 10, 100, 30)),
+            FakeControl("EditControl", name="Text Editor", bounds=(10, 40, 790, 590)),
+        ],
+    )
+    reader = ScreenReader(foreground_fn=lambda: (tree, "notepad", "Untitled - Notepad", 0))
+    ex = ActionExecutor(
+        reader=reader,
+        apps_fn=lambda: FAKE_APPS,
+        launch_fn=lambda _id: None,
+        sleep_fn=lambda _: None,
+        focus_fn=lambda _n, _t: None,
+    )
+    printed: list[str] = []
+    client = PcClient(executor=ex, use_mic=False, printer=printed.append)
+
+    class FakeWs:
+        def __init__(self, incoming: list[dict]) -> None:
+            self.incoming = [json.dumps(m) for m in incoming]
+            self.sent: list[dict] = []
+
+        async def send(self, raw: str) -> None:
+            self.sent.append(json.loads(raw))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            if not self.incoming:
+                raise StopAsyncIteration
+            return self.incoming.pop(0)
+
+    ws = FakeWs([
+        {"type": "status", "text": "Connected"},
+        {"type": "action", "id": "act-42", "name": "open_app", "input": {"app_name": "Notepad"}},
+        {"type": "speak", "text": "Notepad खुल गया है।", "audio_b64": None, "pc": True},
+        {"type": "done", "success": True},
+    ])
+
+    try:
+        asyncio.run(client.run_session(ws))
+    finally:
+        client.close()
+
+    assert ws.sent[0] == {"type": "hello", "device": "windows"}
+    obs = ws.sent[1]
+    assert obs["type"] == "observation"
+    assert obs["action_id"] == "act-42"
+    assert obs["result"] == "OK opened Notepad"
+    assert obs["screen"]["app"] == "notepad"
+    assert any("Jarvis: Notepad" in line for line in printed)
+
+
+
