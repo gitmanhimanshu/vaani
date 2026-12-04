@@ -82,7 +82,8 @@ _READ_WORDS = re.compile(
 
 def is_read_request(task: str) -> bool:
     return bool(_READ_WORDS.search(task or ""))
-PHONE_TOOLS = {"open_app", "tap", "type_text", "scroll", "back", "home", "wait", "press_enter", "paste"}
+PHONE_TOOLS = {"open_app", "tap", "type_text", "scroll", "back", "home", "wait", "press_enter", "paste",
+               "hotkey", "open_url"}
 
 
 @dataclass
@@ -173,7 +174,8 @@ class Agent:
             convo.follow_up_until = time.monotonic() + seconds + self.cfg.follow_up_seconds
         return ok
 
-    async def run(self, task: str, phone: PhoneLink, convo: Conversation | None = None) -> bool:
+    async def run(self, task: str, phone: PhoneLink, convo: Conversation | None = None,
+                  device: str = "android") -> bool:
         """Runs one task to the end. Returns True on success."""
         guard = Guard()
         ack_task: asyncio.Task | None = None
@@ -186,7 +188,7 @@ class Agent:
             recent = convo.context() if convo else ""
             head = f"RECENT:\n{recent}\n\n" if recent else ""
             messages: list[dict[str, Any]] = [
-                {"role": "system", "content": system_prompt(self.cfg.persona, self.cfg.assistant_name)},
+                {"role": "system", "content": system_prompt(self.cfg.persona, self.cfg.assistant_name, device)},
                 {"role": "user", "content": f"{head}TIME: {now_text()}\nTASK: {task}\n\n"
                                             f"{format_screen(screen)}"},
             ]
@@ -351,5 +353,9 @@ def _describe(name: str, args: dict[str, Any]) -> str:
     if name == "type_text":
         return "Type kar raha hoon..."
     if name == "scroll":
-        return "Scroll kar raha hoon..."
+        return f"Scroll kar raha hoon..."
+    if name == "hotkey":
+        return f"Shortcut ({args.get('keys')})..."
+    if name == "open_url":
+        return "Website khol raha hoon..."
     return f"{name}..."

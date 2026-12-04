@@ -148,7 +148,7 @@ button.no { color: var(--red); border-color: var(--red); }
   <header>
     <div class="brand">{{NAME}}<small>Personal Assistant Interface</small></div>
     <div class="chips">
-      <div class="chip"><span id="phoneDot" class="dot"></span>Phone <b id="phoneTxt">offline</b></div>
+      <div class="chip"><span id="phoneDot" class="dot"></span><span id="deviceLbl">Phone</span> <b id="phoneTxt">offline</b></div>
       <div class="chip">Voice <b id="voiceTxt">-</b></div>
       <div class="chip">Model <b id="modelTxt">-</b></div>
       <div class="chip"><span id="linkDot" class="dot"></span>Link <b id="linkTxt">...</b></div>
@@ -265,18 +265,23 @@ button.no { color: var(--red); border-color: var(--red); }
     if (name === "type_text") return `type "${i.text}"`;
     if (name === "scroll") return `scroll ${i.direction || ""}`;
     if (name === "paste") return `paste into #${i.element_id}`;
+    if (name === "hotkey") return `hotkey ${i.keys || ""}`;
+    if (name === "open_url") return `open ${i.url || ""}`;
     return name;
   }
 
   // ----- events from the server
+  function deviceLabel(dev) {
+    return (dev || "").toLowerCase() === "windows" ? "PC" : "Phone";
+  }
   function onEvent(m) {
     switch (m.type) {
       case "hello":
         $("voiceTxt").textContent = `${m.voice} · ${m.speak_on}`;
         $("modelTxt").textContent = (m.models && m.models[0] || "-").split("/").pop();
-        setPhone(m.phone);
+        setPhone(m.phone, m.device);
         break;
-      case "phone": setPhone(m.connected); act("phone", m.connected ? "connected" : "disconnected", m.connected ? "ok" : "err", m.t); break;
+      case "phone": setPhone(m.connected, m.device); act("phone", `${deviceLabel(m.device)} ${m.connected ? "connected" : "disconnected"}`, m.connected ? "ok" : "err", m.t); break;
       case "listening": if (!body.classList.contains("speaking")) setState("listening", "LISTENING", "Hearing you..."); break;
       case "transcript":
         if (m.ignored) { say("HEARD · IGNORED", m.text, "you ignored"); setState(null, "STANDBY", `Say "${document.title.split(" ")[0]}" first`); }
@@ -309,9 +314,11 @@ button.no { color: var(--red); border-color: var(--red); }
         act(m.source, m.text, m.level === "WARNING" || m.level === "ERROR" ? "err" : "log", m.t); break;
     }
   }
-  function setPhone(on) {
+  function setPhone(on, dev) {
     $("phoneDot").classList.toggle("on", !!on);
     $("phoneTxt").textContent = on ? "online" : "offline";
+    if (dev) $("deviceLbl").textContent = deviceLabel(dev);
+    else if (!on) $("deviceLbl").textContent = "Phone";
   }
 
   // ----- connection (reconnects by itself)

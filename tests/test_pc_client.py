@@ -470,4 +470,75 @@ def test_pc_client_protocol_hello_and_observation(tmp_path, monkeypatch):
     assert any("Jarvis: Notepad" in line for line in printed)
 
 
+# ---------------------------------------------------------------------------
+# M5: Server Windows device support
+# ---------------------------------------------------------------------------
+
+
+def test_server_windows_prompt_guard_and_ws_device():
+    from fastapi.testclient import TestClient
+    from saathi.brain import Brain, BrainReply, ToolCall, system_prompt
+    from saathi.config import Config
+    from saathi.guard import Guard
+    from saathi.main import create_app
+    from saathi.voice import SarvamVoice
+
+    android_p = system_prompt("jarvis", "Jarvis")
+    windows_p = system_prompt("jarvis", "Jarvis", "windows")
+
+    assert "operate their Android phone" in android_p
+    assert "hotkey and open_url are PC-only" in android_p
+    assert "operate their Windows PC" in windows_p
+    assert "Windows PC rules:" in windows_p
+    assert "open_url" in windows_p and "hotkey" in windows_p
+    assert "com.saathi.agent" not in windows_p
+    assert "Play Store" not in windows_p
+    assert "Snap Map" not in windows_p
+    assert len(windows_p) <= len(android_p)
+
+    # Guard checks open_url
+    g = Guard()
+    assert not g.check("open_url", {"url": "http://example.com"}, {}).allow
+    assert not g.check("open_url", {"url": "https://netbanking.hdfcbank.com"}, {}).allow
+    assert g.check("open_url", {"url": "https://www.youtube.com"}, {}).allow
+
+    class CaptureBrain(Brain):
+        def __init__(self):
+            self.seen = []
+
+        async def next(self, messages, on_status=None):
+            self.seen.append(messages)
+            call = ToolCall(id="c1", name="finish", arguments=json.dumps({"success": True, "say": "जी सर।"}))
+            return BrainReply(
+                assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call.id, "type": "function", "function": {"name": "finish", "arguments": call.arguments}}
+                ]},
+                tool_calls=[call],
+            )
+
+    import json
+    cfg = Config(groq_api_key="x", smart_turn=False, token="tok")
+    brain = CaptureBrain()
+    app = create_app(cfg, brain=brain, voice=SarvamVoice(cfg))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ui/ws") as ui:
+            assert ui.receive_json()["type"] == "hello"
+            with client.websocket_connect("/ws?token=tok") as ws:
+                ws.send_json({"type": "hello", "device": "windows"})
+                ws.send_json({"type": "command", "text": "hello"})
+                while True:
+                    msg = ws.receive_json()
+                    if msg["type"] == "action":
+                        ws.send_json({"type": "observation", "action_id": msg["id"],
+                                      "result": "OK", "screen": {"app": "notepad", "elements": []}})
+                    elif msg["type"] == "done":
+                        break
+            ui_events = [ui.receive_json() for _ in range(8)]
+
+    assert "Windows PC rules:" in brain.seen[0][0]["content"]
+    assert any(e.get("type") == "phone" and e.get("device") == "windows" and e.get("connected") for e in ui_events)
+
+
+
 

@@ -161,6 +161,7 @@ class Session:
     def __init__(self, phone: PhoneLink, agent: Agent, cfg: Config) -> None:
         self.phone = phone
         self.agent = agent
+        self.device: str = "android"
         self.task: asyncio.Task | None = None
         self.awaiting_command_until = 0.0
         self.awake_seconds = max(0.0, cfg.awake_minutes) * 60
@@ -189,7 +190,7 @@ class Session:
         log.info("Task: %s", text)
         self.wake()
         self.convo.follow_up_until = 0.0
-        self.task = asyncio.create_task(self.agent.run(text, self.phone, self.convo))
+        self.task = asyncio.create_task(self.agent.run(text, self.phone, self.convo, device=self.device))
 
     async def cancel(self) -> None:
         if self.running:
@@ -213,7 +214,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
     set_wake_name(cfg.assistant_name)
     app = FastAPI(title=f"{cfg.assistant_name} server", version=__version__)
     bus = EventBus()
-    ui_state: dict[str, Any] = {"handler": None}     # the connected phone's handler for UI commands
+    ui_state: dict[str, Any] = {"handler": None, "device": "android"}  # active device handler & type for UI
     attach_log_handler(bus)
 
     @app.on_event("startup")
@@ -259,7 +260,8 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
         await ws.send_json({"type": "hello", "name": cfg.assistant_name, "persona": cfg.persona,
                             "models": cfg.groq_models, "voice": cfg.sarvam_tts_speaker,
                             "speak_on": "pc" if (pc is not None and pc.available and cfg.speak_on == "pc")
-                            else "phone", "phone": ui_state["handler"] is not None})
+                            else "phone", "phone": ui_state["handler"] is not None,
+                            "device": ui_state.get("device", "android")})
 
         async def forward() -> None:
             while True:
@@ -308,7 +310,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
         phone = PhoneLink(send_to_phone)
         s = Session(phone, agent, cfg)
         log.info("Phone connected")
-        bus.publish({"type": "phone", "connected": True})
+        bus.publish({"type": "phone", "connected": True, "device": s.device})
 
         async def stop_voice() -> None:
             stop_voice_on_pc()
@@ -330,6 +332,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                 await s.cancel()
 
         ui_state["handler"] = on_ui
+        ui_state["device"] = s.device
 
         async def on_text_command(text: str) -> None:
             text = text.strip()
@@ -547,15 +550,20 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                 elif kind == "cancel":
                     await s.cancel()
                 elif kind == "hello":
+                    s.device = str(msg.get("device") or "android").strip().lower() or "android"
+                    if ui_state["handler"] is on_ui:
+                        ui_state["device"] = s.device
+                    bus.publish({"type": "phone", "connected": True, "device": s.device})
                     await phone.send({"type": "status",
-                                      "text": f"Server se jud gaya (model: {cfg.groq_model}, "
+                                      "text": f"Server se jud gaya (device: {s.device}, model: {cfg.groq_model}, "
                                               f"voice: {'Sarvam' if voice.enabled else 'off'})"})
         except WebSocketDisconnect:
-            log.info("Phone disconnected")
+            log.info("Device disconnected (%s)", s.device)
         finally:
             if ui_state["handler"] is on_ui:
                 ui_state["handler"] = None
-            bus.publish({"type": "phone", "connected": False})
+                ui_state["device"] = "android"
+            bus.publish({"type": "phone", "connected": False, "device": s.device})
             if s.running:
                 s.task.cancel()
             if s.pending_timer:

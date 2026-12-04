@@ -108,6 +108,15 @@ class Guard:
                 return Decision(False, reason=f"'{app}' is a money/banking app; Leo never operates those.")
             return Decision()
 
+        if name == "open_url":
+            url = str(args.get("url", "")).strip()
+            if not url.lower().startswith("https://"):
+                return Decision(False, reason="open_url only allows https:// URLs.")
+            url_low = url.lower()
+            if is_blocked_app(url) or any(w in url_low for w in BLOCKED_APP_WORDS):
+                return Decision(False, reason=f"'{url}' is a money/banking site; Leo never operates those.")
+            return Decision()
+
         current_app = (screen or {}).get("app", "")
         if current_app == "com.saathi.agent":
             return Decision(False, reason="This is Leo's own settings screen. Use open_app or home instead.")
