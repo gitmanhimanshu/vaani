@@ -99,6 +99,9 @@ class Config:
             gem = self.gemini_model if self.gemini_model.startswith("gemini:") else f"gemini:{self.gemini_model}"
             if gem not in out:
                 out.append(gem)
+            lite = "gemini:gemini-2.5-flash-lite"
+            if lite not in out:
+                out.append(lite)
         out += [m for m in self.groq_fallback_models if m and m not in out]
         return out
 

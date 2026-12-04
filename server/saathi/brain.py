@@ -455,8 +455,7 @@ class GroqBrain(Brain):
         return self._get_client()
 
     async def next(self, messages: list[dict[str, Any]], on_status: StatusFn | None = None) -> BrainReply:
-        """Asks the first model that is not rate-limited. When Groq is slow (> fast fallback)
-        or hits its limit, shifts immediately to Gemini."""
+        """Asks the first ready model; routes to the next model after 1s (or on error/429)."""
         models = self.cfg.groq_models
         if not self.cfg.groq_api_key:
             models = [m for m in models if is_local(m) or (bool(self.cfg.gemini_api_key) and is_gemini(m))]
@@ -464,42 +463,53 @@ class GroqBrain(Brain):
                 self._get_client()   # raises the "key missing" error
         tool_retries = 0
         net_retries = 0
-        for _ in range(16):
+        fast_limit = self.cfg.groq_fast_fallback_seconds
+        for _ in range(24):
             now = time.monotonic()
             ready = [m for m in models if self._cooldown.get(m, 0.0) <= now]
             if not ready:
-                wait = max(1.0, min(min(self._cooldown[m] for m in models) - now, 60.0))
-                log.info("All models rate-limited, waiting %.0fs", wait)
+                wait = max(0.2, min(min(self._cooldown[m] for m in models) - now, 10.0))
+                log.info("All models rate-limited, waiting %.1fs", wait)
                 if on_status:
                     await on_status(f"Limit reached, waiting {wait:.0f}s...")
                 await asyncio.sleep(wait)
                 continue
             model = ready[0]
+            has_fallback = len(ready) > 1
+            step_timeout = fast_limit if (has_fallback and fast_limit > 0) else None
+
             if is_local(model):
                 try:
-                    reply = await self._ask_local(model, messages)
+                    coro = self._ask_local(model, messages)
+                    reply = await (asyncio.wait_for(coro, timeout=step_timeout) if step_timeout else coro)
                     self.last_model = model
                     return reply
                 except Exception as e:
-                    # Ollama not running, too slow or a bad answer: use the online models for a minute
+                    # Ollama not running, too slow or a bad answer: use other models for a minute
                     self._cooldown[model] = time.monotonic() + 60
-                    log.warning("Local model %s failed (%s), skipping it", model, str(e)[:120])
+                    log.warning("Local model %s failed (%s), routing to next model", model, str(e)[:120])
                     continue
             if is_gemini(model):
                 try:
-                    reply = await self._ask_gemini(model, messages)
+                    coro = self._ask_gemini(model, messages)
+                    reply = await (asyncio.wait_for(coro, timeout=step_timeout) if step_timeout else coro)
                     self.last_model = model
                     return reply
+                except asyncio.TimeoutError:
+                    self._cooldown[model] = time.monotonic() + 30.0
+                    log.info("Gemini %s exceeded %.1fs, routing to next model", model, fast_limit)
+                    continue
                 except BrainError:
+                    if has_fallback:
+                        self._cooldown[model] = time.monotonic() + 3600
+                        log.warning("Gemini %s auth/config failed, routing to next model", model)
+                        continue
                     raise
                 except Exception as e:
                     self._cooldown[model] = time.monotonic() + 10
-                    log.warning("Gemini model %s failed (%s), trying next model", model, str(e)[:120])
+                    log.warning("Gemini model %s failed (%s), routing to next model", model, str(e)[:120])
                     continue
 
-            has_gemini_fallback = bool(self.cfg.gemini_api_key) and any(
-                is_gemini(m) and self._cooldown.get(m, 0.0) <= now for m in models
-            )
             client = self._client_for(model)
             extra: dict[str, Any] = {}
             if self.cfg.groq_reasoning_effort and model.startswith("openai/gpt-oss"):
@@ -513,34 +523,30 @@ class GroqBrain(Brain):
                     # made gpt-oss invent tools like "commentary"
                     tool_choice="required",
                     temperature=0.2,
-                    max_tokens=1024,
+                    max_tokens=320,
                     extra_body=extra or None,
                 )
-                fast_limit = self.cfg.groq_fast_fallback_seconds
-                if has_gemini_fallback and fast_limit > 0:
-                    resp = await asyncio.wait_for(coro, timeout=fast_limit)
-                else:
-                    resp = await coro
+                resp = await (asyncio.wait_for(coro, timeout=step_timeout) if step_timeout else coro)
                 self.last_model = model
                 break
             except asyncio.TimeoutError:
                 self._cooldown[model] = time.monotonic() + 60.0
-                log.info("Groq %s exceeded %.1fs, shifting to Gemini", model, self.cfg.groq_fast_fallback_seconds)
+                log.info("Model %s exceeded %.1fs, routing to next model", model, fast_limit)
                 continue
             except openai.RateLimitError as e:
                 wait = _retry_after(e, default=8.0)
                 self._cooldown[model] = time.monotonic() + wait
-                log.info("Rate limit on %s (%.0fs), trying the next model", model, wait)
+                log.info("Rate limit on %s (%.0fs), routing to next model", model, wait)
             except openai.AuthenticationError as e:
-                if has_gemini_fallback:
+                if has_fallback:
                     self._cooldown[model] = time.monotonic() + 3600
-                    log.warning("Groq auth failed (401), shifting to Gemini")
+                    log.warning("Auth failed on %s (401), routing to next model", model)
                     continue
                 raise BrainError("Groq API key galat hai (401).") from e
             except (openai.NotFoundError, openai.PermissionDeniedError) as e:
                 # Model removed or not allowed on this key: skip it for an hour
                 self._cooldown[model] = time.monotonic() + 3600
-                log.warning("Model %s not usable (%s), skipping it", model, e)
+                log.warning("Model %s not usable (%s), routing to next model", model, e)
             except openai.BadRequestError as e:
                 body = getattr(e, "body", None) or {}
                 err = body.get("error", body) if isinstance(body, dict) else {}
@@ -560,14 +566,17 @@ class GroqBrain(Brain):
                 if ("tool" in low or "parsing failed" in low or "failed_generation" in low) and tool_retries < 3:
                     tool_retries += 1
                     log.warning("%s wrote a bad tool call, retrying: %s", model, msg[:120])
-                    if tool_retries >= 2:
+                    if tool_retries >= 2 or has_fallback:
                         self._cooldown[model] = time.monotonic() + 5
+                    continue
+                if has_fallback:
+                    self._cooldown[model] = time.monotonic() + 10
                     continue
                 raise BrainError(f"Groq request error: {msg[:200]}") from e
             except (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError) as e:
-                if has_gemini_fallback:
+                if has_fallback:
                     self._cooldown[model] = time.monotonic() + 15.0
-                    log.info("Groq error (%s), shifting to Gemini", type(e).__name__)
+                    log.info("Error on %s (%s), routing to next model", model, type(e).__name__)
                     continue
                 net_retries += 1
                 if net_retries > 2:

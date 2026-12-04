@@ -818,6 +818,54 @@ def test_chrome_tabs_claude_contenteditable_and_ui_url():
     assert "Cricbuzz" in names and "Claude" in names and "Send Message" in names
 
 
+def test_all_models_route_on_fast_timeout():
+    import asyncio
+    import httpx
+    from saathi.brain import GroqBrain
+    from saathi.config import Config
+
+    tried: list[str] = []
+
+    def gem_handler(request: httpx.Request) -> httpx.Response:
+        path = str(request.url).split("?")[0]
+        tried.append(path.split("/models/")[-1].split(":")[0])
+        if "flash-lite" in path:
+            return httpx.Response(200, json={
+                "candidates": [{"content": {"parts": [
+                    {"functionCall": {"name": "finish", "args": {"success": True, "say": "Fast reply."}}}
+                ]}}]
+            })
+        # First Gemini model returns 429 rate-limit -> should route immediately to flash-lite
+        return httpx.Response(429, text="rate limited")
+
+    cfg = Config(
+        groq_api_key="fake-groq",
+        groq_model="openai/gpt-oss-120b",
+        gemini_api_key="AQ.fake-key",
+        gemini_model="gemini-2.5-flash",
+        groq_fallback_models=("qwen/qwen3.8-27b",),
+        groq_fast_fallback_seconds=0.05,
+    )
+    brain = GroqBrain(cfg)
+    brain._gemini_http = httpx.AsyncClient(transport=httpx.MockTransport(gem_handler))
+
+    class SlowGroqCompletions:
+        async def create(self, **kw):
+            tried.append(kw["model"])
+            await asyncio.sleep(0.5)
+
+    class FakeGroqClient:
+        class chat:
+            completions = SlowGroqCompletions()
+
+    brain._client = FakeGroqClient()  # type: ignore[assignment]
+    reply = asyncio.run(brain.next([{"role": "user", "content": "hi"}]))
+    assert tried == ["openai/gpt-oss-120b", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    assert brain.last_model == "gemini:gemini-2.5-flash-lite"
+    assert reply.tool_calls[0].name == "finish"
+
+
+
 
 
 
