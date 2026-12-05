@@ -43,8 +43,10 @@ class Config:
     # Fast Gemini fallback (Vertex Express Mode AQ.* or Google AI Studio AIza* key)
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
-    # Shift from Groq to Gemini after this many seconds (or immediately on rate-limit/error)
-    groq_fast_fallback_seconds: float = 1.0
+    # If a model has not answered after this many seconds, the next model is asked in parallel
+    # and the first good answer wins (a failed model is skipped at once). gpt-oss-120b usually
+    # answers in about 1 s, so 2 s rarely doubles a request.
+    groq_fast_fallback_seconds: float = 2.0
 
     sarvam_api_key: str = ""
     sarvam_stt_model: str = "saaras:v4"
@@ -118,7 +120,7 @@ def load_config() -> Config:
         groq_reasoning_effort=os.getenv("GROQ_REASONING_EFFORT", "medium").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
-        groq_fast_fallback_seconds=_float("GROQ_FAST_FALLBACK_SECONDS", 1.0),
+        groq_fast_fallback_seconds=_float("GROQ_FAST_FALLBACK_SECONDS", 2.0),
         sarvam_api_key=os.getenv("SARVAM_API_KEY", "").strip(),
         sarvam_stt_model=os.getenv("SARVAM_STT_MODEL", "saaras:v4").strip(),
         sarvam_stt_mode=os.getenv("SARVAM_STT_MODE", "translit").strip(),

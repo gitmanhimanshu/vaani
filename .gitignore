@@ -16,6 +16,7 @@ android/local.properties
 
 # local files that should not be shared
 server/*.log
+*.log
 server/.env.*
 !server/.env.example
 voice_samples/

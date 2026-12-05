@@ -434,6 +434,19 @@ def is_gemini(model: str) -> bool:
     return model.startswith(GEMINI_PREFIX)
 
 
+BRAIN_DEADLINE = 45.0        # give up one step after this long (all models together)
+MAX_PARALLEL_MODELS = 2      # a slow model + one backup asked in parallel
+
+
+class _ModelFailed(Exception):
+    """One model could not answer; skip it for `cooldown` seconds."""
+
+    def __init__(self, cooldown: float, message: str) -> None:
+        super().__init__(message)
+        self.cooldown = cooldown
+        self.message = message
+
+
 class GroqBrain(Brain):
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
@@ -459,137 +472,130 @@ class GroqBrain(Brain):
         return self._get_client()
 
     async def next(self, messages: list[dict[str, Any]], on_status: StatusFn | None = None) -> BrainReply:
-        """Asks the first ready model; routes to the next model after 1s (or on error/429)."""
+        """Gets the next step from the fastest good model ("hedged" fallback).
+
+        Asks the first ready model. A failure (rate limit, bad tool call, error) moves on to the
+        next model at once. A model that is merely slow is NOT cut off: after
+        GROQ_FAST_FALLBACK_SECONDS the next model is asked in parallel and the first good answer
+        wins, so a slow answer never blocks and a good model is never wasted or banned.
+        """
         models = self.cfg.groq_models
         if not self.cfg.groq_api_key:
             models = [m for m in models if is_local(m) or (bool(self.cfg.gemini_api_key) and is_gemini(m))]
             if not models:
                 self._get_client()   # raises the "key missing" error
-        tool_retries = 0
-        net_retries = 0
-        fast_limit = self.cfg.groq_fast_fallback_seconds
-        for _ in range(24):
+        hedge_after = max(0.05, self.cfg.groq_fast_fallback_seconds or 2.0)
+        deadline = time.monotonic() + BRAIN_DEADLINE
+        running: dict[asyncio.Task, str] = {}
+        last_error = ""
+
+        def start_next() -> bool:
             now = time.monotonic()
-            ready = [m for m in models if self._cooldown.get(m, 0.0) <= now]
-            if not ready:
-                wait = max(0.2, min(min(self._cooldown[m] for m in models) - now, 10.0))
-                log.info("All models rate-limited, waiting %.1fs", wait)
-                if on_status:
-                    await on_status(f"Limit reached, waiting {wait:.0f}s...")
-                await asyncio.sleep(wait)
-                continue
-            model = ready[0]
-            has_fallback = len(ready) > 1
-            step_timeout = fast_limit if (has_fallback and fast_limit > 0) else None
+            busy = set(running.values())
+            for m in models:
+                if m not in busy and self._cooldown.get(m, 0.0) <= now:
+                    running[asyncio.create_task(self._attempt(m, messages))] = m
+                    return True
+            return False
 
-            if is_local(model):
-                try:
-                    coro = self._ask_local(model, messages)
-                    reply = await (asyncio.wait_for(coro, timeout=step_timeout) if step_timeout else coro)
-                    self.last_model = model
-                    return reply
-                except Exception as e:
-                    # Ollama not running, too slow or a bad answer: use other models for a minute
-                    self._cooldown[model] = time.monotonic() + 60
-                    log.warning("Local model %s failed (%s), routing to next model", model, str(e)[:120])
+        try:
+            while True:
+                if not running and not start_next():
+                    # Every model is cooling down: wait for the first one (never longer than 10 s)
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise BrainError(last_error or "Sab models abhi busy hain, thodi der baad try karo.")
+                    wait = max(0.2, min(min(self._cooldown.get(m, now) for m in models) - now, 10.0))
+                    log.info("All models rate-limited, waiting %.1fs", wait)
+                    if on_status:
+                        await on_status(f"Limit reached, waiting {wait:.0f}s...")
+                    await asyncio.sleep(wait)
                     continue
-            if is_gemini(model):
-                try:
-                    coro = self._ask_gemini(model, messages)
-                    reply = await (asyncio.wait_for(coro, timeout=step_timeout) if step_timeout else coro)
-                    self.last_model = model
-                    return reply
-                except asyncio.TimeoutError:
-                    self._cooldown[model] = time.monotonic() + 30.0
-                    log.info("Gemini %s exceeded %.1fs, routing to next model", model, fast_limit)
+                done, _ = await asyncio.wait(running, timeout=hedge_after,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    # Still thinking: ask the next model too (at most 2 at a time), keep both
+                    if len(running) < MAX_PARALLEL_MODELS and start_next():
+                        log.info("%s is slow (> %.1fs), asking %s in parallel",
+                                 ", ".join(running.values()), hedge_after, list(running.values())[-1])
+                    elif time.monotonic() >= deadline:
+                        raise BrainError(last_error or "Model ne time pe jawab nahi diya.")
                     continue
-                except BrainError:
-                    if has_fallback:
-                        self._cooldown[model] = time.monotonic() + 3600
-                        log.warning("Gemini %s auth/config failed, routing to next model", model)
+                for task in done:
+                    model = running.pop(task)
+                    try:
+                        reply = task.result()
+                    except _ModelFailed as f:
+                        self._cooldown[model] = time.monotonic() + f.cooldown
+                        last_error = f.message
+                        log.info("%s failed (%s), next model", model, f.message[:120])
                         continue
-                    raise
-                except Exception as e:
-                    self._cooldown[model] = time.monotonic() + 10
-                    log.warning("Gemini model %s failed (%s), routing to next model", model, str(e)[:120])
-                    continue
-
-            client = self._client_for(model)
-            extra: dict[str, Any] = {}
-            if self.cfg.groq_reasoning_effort and model.startswith("openai/gpt-oss"):
-                extra["reasoning_effort"] = self.cfg.groq_reasoning_effort
-            try:
-                coro = client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    tools=TOOLS,
-                    # Always answer through a tool (chat replies go through finish.say); free text
-                    # made gpt-oss invent tools like "commentary"
-                    tool_choice="required",
-                    temperature=0.2,
-                    max_tokens=320,
-                    extra_body=extra or None,
-                )
-                resp = await (asyncio.wait_for(coro, timeout=step_timeout) if step_timeout else coro)
-                self.last_model = model
-                break
-            except asyncio.TimeoutError:
-                self._cooldown[model] = time.monotonic() + 60.0
-                log.info("Model %s exceeded %.1fs, routing to next model", model, fast_limit)
-                continue
-            except openai.RateLimitError as e:
-                wait = _retry_after(e, default=8.0)
-                self._cooldown[model] = time.monotonic() + wait
-                log.info("Rate limit on %s (%.0fs), routing to next model", model, wait)
-            except openai.AuthenticationError as e:
-                if has_fallback:
-                    self._cooldown[model] = time.monotonic() + 3600
-                    log.warning("Auth failed on %s (401), routing to next model", model)
-                    continue
-                raise BrainError("Groq API key galat hai (401).") from e
-            except (openai.NotFoundError, openai.PermissionDeniedError) as e:
-                # Model removed or not allowed on this key: skip it for an hour
-                self._cooldown[model] = time.monotonic() + 3600
-                log.warning("Model %s not usable (%s), routing to next model", model, e)
-            except openai.BadRequestError as e:
-                body = getattr(e, "body", None) or {}
-                err = body.get("error", body) if isinstance(body, dict) else {}
-                msg = (err.get("message") if isinstance(err, dict) else None) or str(e)
-                if "decommission" in msg.lower() or "does not exist" in msg.lower():
-                    self._cooldown[model] = time.monotonic() + 3600
-                    log.warning("Model %s not usable: %s", model, msg[:120])
-                    continue
-                # The model sometimes writes a malformed tool call; ask again (a different model
-                # after the first retry)
-                salvaged = _salvage(err if isinstance(err, dict) else {})
-                if salvaged is not None:
-                    log.info("%s named its reply 'commentary'; using it as finish", model)
                     self.last_model = model
-                    return salvaged
-                low = msg.lower()
-                if ("tool" in low or "parsing failed" in low or "failed_generation" in low) and tool_retries < 3:
-                    tool_retries += 1
-                    log.warning("%s wrote a bad tool call, retrying: %s", model, msg[:120])
-                    if tool_retries >= 2 or has_fallback:
-                        self._cooldown[model] = time.monotonic() + 5
-                    continue
-                if has_fallback:
-                    self._cooldown[model] = time.monotonic() + 10
-                    continue
-                raise BrainError(f"Groq request error: {msg[:200]}") from e
-            except (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError) as e:
-                if has_fallback:
-                    self._cooldown[model] = time.monotonic() + 15.0
-                    log.info("Error on %s (%s), routing to next model", model, type(e).__name__)
-                    continue
-                net_retries += 1
-                if net_retries > 2:
-                    raise BrainError(f"Groq se connect nahi ho paya: {e}") from e
-                await asyncio.sleep(1 + net_retries)
-        else:
-            raise BrainError("Groq rate limit baar baar aa raha hai, thodi der baad try karo.")
+                    return reply
+                if len(running) < MAX_PARALLEL_MODELS:
+                    start_next()        # replace a failed model at once
+        finally:
+            for task in running:
+                task.cancel()
 
-        msg = resp.choices[0].message
+    async def _attempt(self, model: str, messages: list[dict[str, Any]]) -> BrainReply:
+        """One request to one model. Raises _ModelFailed(cooldown, message) on any failure."""
+        if is_local(model):
+            try:
+                return await self._ask_local(model, messages)
+            except Exception as e:      # Ollama not running or a bad answer
+                raise _ModelFailed(60.0, f"local model: {str(e)[:100]}") from e
+        if is_gemini(model):
+            try:
+                return await self._ask_gemini(model, messages)
+            except BrainError as e:     # bad key
+                raise _ModelFailed(3600.0, str(e)) from e
+            except Exception as e:      # 429 (it set its own cooldown), HTTP or network error
+                left = self._cooldown.get(model, 0.0) - time.monotonic()
+                raise _ModelFailed(left if left > 0 else 10.0, str(e)[:120]) from e
+
+        client = self._client_for(model)
+        extra: dict[str, Any] = {}
+        if self.cfg.groq_reasoning_effort and model.startswith("openai/gpt-oss"):
+            extra["reasoning_effort"] = self.cfg.groq_reasoning_effort
+        try:
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=TOOLS,
+                # Always answer through a tool (chat replies go through finish.say); free text
+                # made gpt-oss invent tools like "commentary"
+                tool_choice="required",
+                temperature=0.2,
+                # gpt-oss counts its reasoning here too: 320 left no room for the tool call
+                # (measured: "did not call a tool" and 30+ s of retries on simple tasks)
+                max_tokens=1024,
+                extra_body=extra or None,
+            )
+        except openai.RateLimitError as e:
+            raise _ModelFailed(_retry_after(e, default=8.0), "rate limit") from e
+        except openai.AuthenticationError as e:
+            raise _ModelFailed(3600.0, "Groq API key galat hai (401).") from e
+        except (openai.NotFoundError, openai.PermissionDeniedError) as e:
+            raise _ModelFailed(3600.0, f"model not usable: {e}") from e
+        except openai.BadRequestError as e:
+            body = getattr(e, "body", None) or {}
+            err = body.get("error", body) if isinstance(body, dict) else {}
+            msg = (err.get("message") if isinstance(err, dict) else None) or str(e)
+            if "decommission" in msg.lower() or "does not exist" in msg.lower():
+                raise _ModelFailed(3600.0, f"model not usable: {msg[:120]}") from e
+            salvaged = _salvage(err if isinstance(err, dict) else {})
+            if salvaged is not None:
+                log.info("%s named its reply 'commentary'; using it as finish", model)
+                return salvaged
+            # A malformed tool call: let another model answer this step
+            raise _ModelFailed(3.0, f"bad tool call: {msg[:120]}") from e
+        except (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError) as e:
+            raise _ModelFailed(5.0, f"network: {type(e).__name__}") from e
+        try:
+            msg = resp.choices[0].message
+        except Exception as e:
+            raise _ModelFailed(5.0, "empty response") from e
         calls = [ToolCall(id=tc.id, name=tc.function.name, arguments=tc.function.arguments or "{}")
                  for tc in (msg.tool_calls or [])]
         assistant: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}

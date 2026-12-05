@@ -779,6 +779,15 @@ def test_jarvis_name_and_wake_word():
         assert strip_wake("जार्विस व्हाट्सएप खोलो") == "व्हाट्सएप खोलो"
         assert strip_wake("Hey Jar vis Instagram kholo") == "Instagram kholo"   # split by speech-to-text
         assert strip_wake("Leo, WhatsApp kholo") is None                        # old name no longer wakes
+        # heard from the PC mic: the name written another way must still wake it
+        assert strip_wake("Hello Javis.") == ""
+        assert strip_wake("Hejaalis.") == ""
+        assert strip_wake("Jaarwis, who are you?") == "who are you"
+        assert strip_wake("Hey Jarvees what time is it") == "what time is it"
+        # ordinary words that start with j must not wake it
+        assert strip_wake("Jaise hi main ghar pahuncha") is None
+        assert strip_wake("James is here") is None
+        assert strip_wake("Jis din tum aaoge") is None
     finally:
         set_wake_name("Leo")
     prompt = system_prompt("jarvis", "Jarvis")
@@ -950,6 +959,32 @@ def test_ui_page_and_live_events():
                     assert "audio_b64" not in m and m["text"] == "जी, हो गया।"
                     break
     assert {"phone", "transcript", "speak"} <= kinds
+
+
+def test_ui_controls_the_pc_and_survives_the_phone_leaving():
+    """Phone + PC connected: UI commands go to the PC; the phone leaving must not cut the UI off."""
+    brain = ScriptedBrain([("finish", {"success": True, "say": "Done."})])
+    cfg = _cfg(token="t")
+    app = create_app(cfg, brain=brain, voice=FakeVoice(cfg))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws?token=t") as pc:
+            pc.send_json({"type": "hello", "device": "windows"})
+            pc.receive_json()                                   # status
+            with client.websocket_connect("/ws?token=t") as phone:
+                phone.send_json({"type": "hello", "device": "android"})
+                phone.receive_json()
+            with client.websocket_connect("/ui/ws") as ui:
+                assert ui.receive_json()["device"] == "windows"
+                ui.send_json({"type": "command", "text": "hello"})
+                _drive(pc, FakeWhatsApp(), 1)                  # the PC (not the gone phone) runs it
+    assert len(brain.seen) == 1
+
+
+def test_english_sir_endings():
+    from saathi.agent import add_sir_en
+    assert add_sir_en("Done.") == "Done, sir."
+    assert add_sir_en("Which contact?") == "Which contact, sir?"
+    assert add_sir_en("Notepad is open, sir.") == "Notepad is open, sir."
 
 
 def test_jarvis_persona_adds_sir_to_fixed_lines():

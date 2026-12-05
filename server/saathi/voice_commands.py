@@ -16,9 +16,13 @@ WAKE_SETS = {
     },
     "jarvis": {
         "jarvis", "jarvish", "jarwis", "jaarvis", "jarviss", "jervis", "jarves", "jarvees", "jarwish",
+        "javis", "javish", "jaavis", "jarbis", "jarvice", "jaalis", "jarvees", "jaarvish",
         "जार्विस", "जारविस", "जर्विस", "जार्विश", "जारवीस", "जार्वीस", "जारविश", "जारवेस", "जरविस",
+        "जाविस", "जावीस", "जाविश",
     },
 }
+# Seen from speech-to-text on the PC mic: "Hello Javis", "Hejaalis" (= "Hey Jarvis" run together)
+_HEY = ("hey", "hay", "hei", "he", "hi")
 WAKE_WORDS = set(WAKE_SETS["leo"])
 
 YES_WORDS = {
@@ -82,14 +86,40 @@ def _norm(word: str) -> str:
 
 
 _NORM_WAKE = {_norm(w) for w in WAKE_WORDS}
+_FUZZY_NAME = ""   # set for "jarvis": close Roman spellings also wake it
+
+
+def _edit_distance(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _is_wake(word: str) -> bool:
+    w = _norm(word)
+    if w in _NORM_WAKE:
+        return True
+    for hey in _HEY:   # "Hejarvis", "Heyjavis": greeting and name written as one word
+        if w.startswith(hey) and len(w) > len(hey) + 3 and w[len(hey):] in _NORM_WAKE:
+            return True
+    # "Jarvis" written another way (Javis, Jaarwis, Jarvees): starts with j, ends in s/sh, at most
+    # 2 letters different. Ordinary Hindi words like "jaise", "jis", "jab" are far from it.
+    if _FUZZY_NAME and w.isascii() and w.startswith("j") and w.endswith(("s", "sh")) and 4 <= len(w) <= 8:
+        return _edit_distance(w, _FUZZY_NAME) <= 2
+    return False
 
 
 def set_wake_name(name: str) -> None:
     """Use the wake word of this assistant name ("Leo" or "Jarvis"; another name is used as is)."""
-    global WAKE_WORDS, _NORM_WAKE
+    global WAKE_WORDS, _NORM_WAKE, _FUZZY_NAME
     key = (name or "leo").strip().lower()
     WAKE_WORDS = set(WAKE_SETS.get(key, {key}))
     _NORM_WAKE = {_norm(w) for w in WAKE_WORDS}
+    _FUZZY_NAME = _norm(key) if key == "jarvis" else ""
 
 
 def strip_wake(text: str) -> str | None:
@@ -101,7 +131,7 @@ def strip_wake(text: str) -> str | None:
     """
     matches = list(_TOKEN.finditer(text or ""))
     for i in range(min(3, len(matches))):
-        if _norm(matches[i].group(0)) in _NORM_WAKE:
+        if _is_wake(matches[i].group(0)):
             return text[matches[i].end():].strip(" ,.!?।-:;")
         if i + 1 < len(matches):
             joined = _norm(matches[i].group(0) + matches[i + 1].group(0))

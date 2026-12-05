@@ -214,7 +214,15 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
     set_wake_name(cfg.assistant_name)
     app = FastAPI(title=f"{cfg.assistant_name} server", version=__version__)
     bus = EventBus()
-    ui_state: dict[str, Any] = {"handler": None, "device": "android"}  # active device handler & type for UI
+    # Connected devices, oldest first: (UI command handler, session). The PC UI controls the PC
+    # when it is connected, else the newest device (the phone).
+    devices: list[tuple[Any, Session]] = []
+
+    def ui_target() -> tuple[Any, Session] | None:
+        for handler, sess in reversed(devices):
+            if sess.device == "windows":
+                return handler, sess
+        return devices[-1] if devices else None
     attach_log_handler(bus)
 
     en_reply = (cfg.reply_language or "hindi").strip().lower() == "english"
@@ -259,11 +267,12 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
             return
         await ws.accept()
         q = bus.subscribe()
+        target = ui_target()
         await ws.send_json({"type": "hello", "name": cfg.assistant_name, "persona": cfg.persona,
                             "models": cfg.groq_models, "voice": cfg.sarvam_tts_speaker,
                             "speak_on": "pc" if (pc is not None and pc.available and cfg.speak_on == "pc")
-                            else "phone", "phone": ui_state["handler"] is not None,
-                            "device": ui_state.get("device", "android")})
+                            else "phone", "phone": target is not None,
+                            "device": target[1].device if target else "android"})
 
         async def forward() -> None:
             while True:
@@ -273,7 +282,8 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
         try:
             while True:
                 msg = await ws.receive_json()
-                handler = ui_state["handler"]
+                target = ui_target()
+                handler = target[0] if target else None
                 if handler is None:
                     await ws.send_json({"type": "error", "text": "Phone connected nahi hai."})
                     continue
@@ -333,8 +343,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                 await stop_voice()
                 await s.cancel()
 
-        ui_state["handler"] = on_ui
-        ui_state["device"] = s.device
+        devices.append((on_ui, s))
 
         async def on_text_command(text: str) -> None:
             text = text.strip()
@@ -558,8 +567,6 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
                     await s.cancel()
                 elif kind == "hello":
                     s.device = str(msg.get("device") or "android").strip().lower() or "android"
-                    if ui_state["handler"] is on_ui:
-                        ui_state["device"] = s.device
                     bus.publish({"type": "phone", "connected": True, "device": s.device})
                     await phone.send({"type": "status",
                                       "text": f"Server se jud gaya (device: {s.device}, model: {cfg.groq_model}, "
@@ -567,9 +574,7 @@ def create_app(cfg: Config | None = None, brain: Brain | None = None,
         except WebSocketDisconnect:
             log.info("Device disconnected (%s)", s.device)
         finally:
-            if ui_state["handler"] is on_ui:
-                ui_state["handler"] = None
-                ui_state["device"] = "android"
+            devices[:] = [d for d in devices if d[0] is not on_ui]
             bus.publish({"type": "phone", "connected": False, "device": s.device})
             if s.running:
                 s.task.cancel()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 try:
     from saathi.guard import BLOCKED_APP_WORDS as _GUARD_BLOCKED_WORDS
@@ -19,6 +20,15 @@ except Exception:
     ]
 
 BLOCKED_APP_WORDS: tuple[str, ...] = tuple(_GUARD_BLOCKED_WORDS)
+
+# Window titles: only clear banking/payment/trading names. A browser title is often a video or
+# page title, and the general list's short words ("angel", "kite", "cred", "trading") would
+# block songs like "Angel" or a YouTube video about kites.
+TITLE_BLOCK_WORDS: tuple[str, ...] = (
+    "netbanking", "net banking", "internet banking", "upi", "paytm", "phonepe", "google pay",
+    "gpay", "bhim", "mobikwik", "amazon pay", "binance", "wazirx", "coinswitch", "zerodha",
+    "groww", "upstox", "demat",
+)
 
 # Process names (without .exe) or app/title keywords for terminals and admin tools
 BLOCKED_PC_PROCESSES: tuple[str, ...] = (
@@ -206,9 +216,25 @@ def is_blocked_pc_target(app: str, title: str = "") -> str | None:
         return f"Access to restricted path '{path_hit}' is blocked."
 
     for word in BLOCKED_APP_WORDS:
-        if _contains_word(app_low, word) or _contains_word(title_low, word):
+        if _contains_word(app_low, word):
+            return f"Banking/payment/trading app or site ('{word}') is blocked."
+    for word in TITLE_BLOCK_WORDS:
+        if _contains_word(title_low, word):
             return f"Banking/payment/trading app or site ('{word}') is blocked."
 
+    return None
+
+
+def _blocked_host_word(url: str) -> str | None:
+    """A banking/payment/trading word in the site's address (not in a search query)."""
+    host = (urlparse(url).hostname or "").lower()
+    labels = re.split(r"[.\-]", host)
+    for word in BLOCKED_APP_WORDS:
+        w = word.lower().replace(" ", "")
+        if not w:
+            continue
+        if w in labels or any(lbl.startswith(w) or lbl.endswith(w) for lbl in labels if len(lbl) > len(w)):
+            return word
     return None
 
 
@@ -240,10 +266,9 @@ def check_pc_action(
             return f"BLOCKED: restricted path '{path_hit}'."
         if contains_blocked_script(url):
             return "BLOCKED: script URLs are not allowed."
-        url_low = url.lower()
-        for word in BLOCKED_APP_WORDS:
-            if word.lower() in url_low:
-                return f"BLOCKED: banking/payment/trading site ('{word}') is blocked."
+        word = _blocked_host_word(url)
+        if word:
+            return f"BLOCKED: banking/payment/trading site ('{word}') is blocked."
         return None
 
     if name == "hotkey":

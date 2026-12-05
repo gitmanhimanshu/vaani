@@ -60,6 +60,16 @@ def now_text() -> str:
     return f"{now:%A} {now.day} {now:%B %Y}, {now:%I:%M %p}".replace(", 0", ", ") + f" ({part})"
 
 
+def add_sir_en(text: str) -> str:
+    """English Jarvis lines end with "sir": "Done." -> "Done, sir.", "Which one?" -> "Which one, sir?"."""
+    t = (text or "").strip()
+    if not t or re.search(r"\bsir\b", t, re.IGNORECASE):
+        return t
+    end = t[-1] if t[-1] in ".?!" else "."
+    body = t[:-1].rstrip(" ,") if t[-1] in ".?!" else t.rstrip(" ,")
+    return f"{body}, sir{end}"
+
+
 def add_sir(text: str) -> str:
     """JARVIS style for Leo's fixed lines: "जी, रोक दिया।" -> "जी सर, रोक दिया।"."""
     if "सर" in text:
@@ -146,8 +156,7 @@ class Agent:
         """Speaks text (PC speakers or phone). Returns roughly how long it will play (seconds)."""
         if self.cfg.persona == "jarvis":
             if self._is_en():
-                if "sir" not in text.lower():
-                    text = text.rstrip(".") + ", sir." if text.endswith(".") else f"{text}, sir."
+                text = add_sir_en(text)
             else:
                 text = add_sir(text)
         self.last_spoken = text

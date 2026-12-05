@@ -142,9 +142,13 @@ class PcClient:
             args = msg.get("input") or {}
             self._print(f"Action: {name} {args}")
             loop = asyncio.get_running_loop()
-            result, screen = await loop.run_in_executor(
-                self._uia_pool, _run_action_sync, self.executor, name, args
-            )
+            try:
+                result, screen = await loop.run_in_executor(
+                    self._uia_pool, _run_action_sync, self.executor, name, args
+                )
+            except Exception as exc:     # never leave the server waiting for an answer
+                log.warning("Action %s crashed: %s", name, exc)
+                result, screen = f"ERROR: {exc}", {"app": "", "title": "", "elements": []}
             self._print(f"Result: {result}")
             await send_json({
                 "type": "observation",

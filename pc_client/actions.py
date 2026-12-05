@@ -17,7 +17,8 @@ from typing import Any, Callable
 
 from .config import PcConfig, load_pc_config
 from .safety import check_pc_action, is_blocked_pc_target, normalize_hotkey
-from .screen_reader import ScreenReader, _get_pattern, _safe_attr, enable_dpi_awareness, is_process_elevated
+from .screen_reader import (SPARSE_HINT_ELEMENT, ScreenReader, _get_pattern, _safe_attr,
+                            enable_dpi_awareness, is_process_elevated)
 
 log = logging.getLogger("pc_client.actions")
 
@@ -299,19 +300,31 @@ class ActionExecutor:
             return 0.0
         return self.cfg.settle_default
 
+    def _screen(self) -> dict[str, Any]:
+        """The current screen; never raises (a UI Automation error must not drop the connection)."""
+        try:
+            return self.reader.read_screen()
+        except Exception as exc:
+            log.warning("Reading the screen failed: %s", exc)
+            return {"app": "", "title": "", "note": f"ERROR reading screen: {exc}",
+                    "elements": [dict(SPARSE_HINT_ELEMENT)]}
+
     def execute(self, name: str, args: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         args = args or {}
         if name == "observe":
-            return "OK", self.reader.read_screen()
+            return "OK", self._screen()
 
-        blocked = check_pc_action(name, args, self.reader.last_screen)
+        try:
+            blocked = check_pc_action(name, args, self.reader.last_screen)
+        except Exception as exc:
+            blocked = f"BLOCKED: safety check failed ({exc})"
         if blocked:
             log.info("PC safety blocked %s: %s", name, blocked)
-            return blocked, self.reader.read_screen()
+            return blocked, self._screen()
 
         ui_actions = {"tap", "type_text", "paste", "press_enter", "scroll"}
         if name in ui_actions and self.reader.last_pid and is_process_elevated(self.reader.last_pid):
-            return "ERROR: this window runs as administrator", self.reader.read_screen()
+            return "ERROR: this window runs as administrator", self._screen()
 
         try:
             result = self._dispatch(name, args)
@@ -324,7 +337,7 @@ class ActionExecutor:
             if settle > 0:
                 self._sleep(settle)
 
-        return result, self.reader.read_screen()
+        return result, self._screen()
 
     def _dispatch(self, name: str, args: dict[str, Any]) -> str:
         if name == "open_app":
@@ -454,9 +467,11 @@ class ActionExecutor:
             return "ERROR: could not copy text to clipboard"
         try:
             self._hotkey_fn("ctrl+a")
-            self._sleep(0.03)
+            self._sleep(0.05)
             self._hotkey_fn("ctrl+v")
-            self._sleep(0.08)
+            # Chrome/Electron read the clipboard a little after Ctrl+V; restoring the old
+            # clipboard too soon pastes the OLD text instead of ours.
+            self._sleep(0.35)
         finally:
             if old_clip is not None:
                 _set_clipboard_text(old_clip)
